@@ -1,26 +1,49 @@
--- KeliBuild Full Controller Script (Hooked to Repurposed Leny-UI)
+-- KeliBuild Main Controller (autobuild-main.txt)
+-- Hooked to self-contained KeliBuild UI.lua
+
 local Players = cloneref(game:GetService("Players"))
 local RunService = cloneref(game:GetService("RunService"))
 local UserInputService = cloneref(game:GetService("UserInputService"))
 local HttpService = cloneref(game:GetService("HttpService"))
 local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
-local TweenService = cloneref(game:GetService("TweenService"))
 
 local localPlayer = Players.LocalPlayer
-local camera = workspace.CurrentCamera
 
---// 1. Load or Initialize UI Library
+--// 1. Load KeliBuild UI Library (Global -> Local Cache -> GitHub Raw)
 local UI
 do
-	-- If the UI library is already returned/loaded in the same chunk, use it;
-	-- otherwise load from your local/cached file if available.
+	local repoUiUrl = "https://raw.githubusercontent.com/kelibusinessmail-cloud/KeliBuild/refs/heads/main/UI.lua"
+	local localUiPath = "KeliBuild/UI.lua"
+
 	if typeof(Library) == "table" and typeof(Library.new) == "function" then
 		UI = Library
-	elseif typeof(isfile) == "function" and typeof(readfile) == "function" and isfile("KeliBuild/UI.lua") then
-		UI = loadstring(readfile("KeliBuild/UI.lua"))()
+	elseif typeof(getgenv) == "function" and typeof(getgenv().Library) == "table" and typeof(getgenv().Library.new) == "function" then
+		UI = getgenv().Library
+	elseif typeof(isfile) == "function" and typeof(readfile) == "function" and isfile(localUiPath) then
+		local chunk = loadstring(readfile(localUiPath))
+		assert(chunk, "KeliBuild: failed to compile local KeliBuild/UI.lua")
+		UI = chunk()
+	elseif typeof(request) == "function" then
+		local res = request({ Url = repoUiUrl, Method = "GET" })
+		assert(res and res.Body and #res.Body > 0 and not res.Body:match("^%s*404:"), "KeliBuild: failed to fetch UI.lua from GitHub")
+		if typeof(writefile) == "function" then
+			if typeof(isfolder) == "function" and typeof(makefolder) == "function" then
+				pcall(function()
+					if not isfolder("KeliBuild") then
+						makefolder("KeliBuild")
+					end
+				end)
+			end
+			pcall(writefile, localUiPath, res.Body)
+		end
+		local chunk = loadstring(res.Body)
+		assert(chunk, "KeliBuild: failed to compile fetched UI.lua")
+		UI = chunk()
 	else
-		error("KeliBuild: UI Library not found. Ensure the repurposed UI script runs or is saved at KeliBuild/UI.lua")
+		error("KeliBuild: no HTTP request function or cached UI.lua available to load UI library")
 	end
+
+	assert(typeof(UI) == "table" and typeof(UI.new) == "function", "KeliBuild: UI.lua did not return a valid Library table")
 end
 
 --// 2. KeliBuild State & Configuration
@@ -45,7 +68,8 @@ local State = {
 }
 
 local Connections = {}
-local SpatialGrid = {} -- [cellKey] = { part = BasePart, position = Vector3, data = table }
+local SpatialGrid = {} -- [cellKey] = { position = Vector3, data = table }
+
 local GhostFolder = Instance.new("Folder")
 GhostFolder.Name = "KeliBuild_GhostPreview"
 GhostFolder.Parent = workspace
@@ -206,7 +230,6 @@ local function placeSingleBlock(blockData, worldCFrame: CFrame, remote: Instance
 		end)
 	end
 
-	-- Local visual fallback in workspace so preview/build feedback is immediate
 	local part = Instance.new("Part")
 	part.Name = "KeliBuild_Part"
 	part.Anchored = true
@@ -326,7 +349,7 @@ local function runBuildSequence()
 	local totalBatches = math.ceil(#blocks / batchSize)
 
 	for batchIdx = 1, totalBatches do
-		if State.CancelRequested or (not State.AutoBuild and batchIdx > 1 and not State.Building) then
+		if State.CancelRequested then
 			break
 		end
 
@@ -367,11 +390,14 @@ BuildLeft:createDropdown({
 	list = { "3x3 Foundation", "5x5 Arena Floor", "Watchtower Frame" },
 	default = { State.SelectedPreset },
 	callback = function(val)
-		State.SelectedPreset = tostring(val)
-		local blocks = getActiveBlocks()
-		rebuildSpatialGrid(blocks)
-		updateGhostPreview(blocks)
-		refreshStatus()
+		local chosen = type(val) == "table" and val[1] or val
+		if chosen then
+			State.SelectedPreset = tostring(chosen)
+			local blocks = getActiveBlocks()
+			rebuildSpatialGrid(blocks)
+			updateGhostPreview(blocks)
+			refreshStatus()
+		end
 	end,
 })
 
