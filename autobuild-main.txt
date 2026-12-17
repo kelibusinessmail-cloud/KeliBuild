@@ -1,4 +1,4 @@
--- Auto Builder (Universal Format + Low-Lag Fast Preview + High-Volume 4-Batch Build)
+-- Auto Builder (Universal Format + Scale-Dupe Mode + Low-Lag Preview + 4-Batch Build)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -16,9 +16,11 @@ local MAX_CONCURRENT_SCALE = 28
 local PROPERTY_YIELD_EVERY = 350
 local CACHE_YIELD_EVERY = 600
 local GRID_CELL_SIZE = 10
+local SCALE_DUPE_MIN_SIZE = 0.05
 
 -- State
 local autoBuildRunning = false
+local scaleDupeEnabled = true
 local previewEnabled = false
 local nudgeAmount = 2
 local rotateStepDeg = 15
@@ -301,6 +303,17 @@ local function getScalableObject(partOrModel)
 	return partOrModel
 end
 
+local function sanitizeScaleSize(sz)
+	if typeof(sz) ~= "Vector3" then return Vector3.one end
+	local function clampAxis(n)
+		if math.abs(n) < SCALE_DUPE_MIN_SIZE then
+			return (n < 0 and -1 or 1) * SCALE_DUPE_MIN_SIZE
+		end
+		return n
+	end
+	return Vector3.new(clampAxis(sz.X), clampAxis(sz.Y), clampAxis(sz.Z))
+end
+
 -- Spatial Grid Bucket Cache for High-Detail Lookup
 local function cellKeyFromPos(pos)
 	local cx = math.floor(pos.X / GRID_CELL_SIZE)
@@ -406,13 +419,32 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 	return bestObj
 end
 
+-- Scale-Dupe Helper: Stretches an existing block of the same type to cover a target span/position
+local function applyScaleDupeStretch(item, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache)
+	if not scaleDupeEnabled or not scaleTool then return false end
+	local scaleRF = scaleTool:FindFirstChild("RF")
+	if not scaleRF then return false end
+
+	local cache = sharedCache or buildCandidateCache(zone)
+	local nameList = cache.byName[item.block]
+	if not nameList or #nameList == 0 then return false end
+
+	local donor = nameList[1]
+	if not donor or not donor.obj or not donor.obj.Parent then return false end
+
+	local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
+	local desiredSize = sanitizeScaleSize(item.size)
+	pcall(scaleRF.InvokeServer, scaleRF, donor.obj, desiredSize, targetCF)
+	return true
+end
+
 -- Persistent Worker Pool Batch Runner (No Artificial Delays, Minimal Allocation)
-local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache, onItemDone)
+local function runConcurrentBatch(items, buildTool, scaleTool, zonePart, zoneObj, plotOriginCF, boundsCenter, blockCountCache, sharedCache, onItemDone)
 	local total = #items
-	if total == 0 then return 0, 0 end
+	if total == 0 then return 0, 0, 0 end
 	local rf = buildTool and buildTool:FindFirstChild("RF")
 	if not rf or not zonePart then
-		return 0, total
+		return 0, total, 0
 	end
 
 	for _, item in ipairs(items) do
@@ -428,6 +460,7 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 	local finishedCount = 0
 	local okCount = 0
 	local failCount = 0
+	local dupeScaleCount = 0
 	local lastUiClock = 0
 
 	local function workerLoop()
@@ -449,6 +482,9 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 
 			local ok, res = pcall(rf.InvokeServer, rf, bName, countArg, zonePart, relCF, anchored, targetCF, false)
 			if ok and res ~= false then
+				okCount += 1
+			elseif scaleDupeEnabled and scaleTool and applyScaleDupeStretch(item, scaleTool, zoneObj, plotOriginCF, boundsCenter, sharedCache) then
+				dupeScaleCount += 1
 				okCount += 1
 			else
 				failCount += 1
@@ -482,7 +518,7 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 	if onItemDone then
 		onItemDone(total, total)
 	end
-	return okCount, failCount
+	return okCount, failCount, dupeScaleCount
 end
 
 -- Batch 3: Properties & Scaling (Skips Scaling When Size Already Matches)
@@ -503,14 +539,15 @@ local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boun
 			local props = item.props
 
 			if typeof(item.size) == "Vector3" and scaleRF then
-				if not part or (part.Size - item.size).Magnitude > 0.01 then
+				local safeSize = sanitizeScaleSize(item.size)
+				if not part or (part.Size - safeSize).Magnitude > 0.01 then
 					while activeScale >= MAX_CONCURRENT_SCALE and autoBuildRunning do
 						RunService.Heartbeat:Wait()
 					end
 					if autoBuildRunning then
 						activeScale += 1
 						task.spawn(function()
-							pcall(scaleRF.InvokeServer, scaleRF, targetObj, item.size, targetCF)
+							pcall(scaleRF.InvokeServer, scaleRF, targetObj, safeSize, targetCF)
 							activeScale -= 1
 						end)
 					end
@@ -599,7 +636,7 @@ local function applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone, sh
 end
 
 -- =========================================================================
--- IMPLEMENTED LOADER (Parsers, Normalizers, Cache & Block List)
+-- EXTRACTED LOADER (Parsers, Normalizers, Cache & Block List)
 -- =========================================================================
 local function pickField(tbl, keys)
 	if type(tbl) ~= "table" then return nil end
@@ -1818,6 +1855,24 @@ local fileDropdown = makeDropdown(buildPage, "Build File", fileList, selectedFil
 	syncBlockListFromFile(true)
 end, 1)
 
+local scaleDupeBtn = Instance.new("TextButton")
+scaleDupeBtn.Name = "ScaleDupeToggle"
+scaleDupeBtn.Size = UDim2.new(1, 0, 0, 30)
+scaleDupeBtn.BackgroundColor3 = Color3.fromRGB(58, 92, 148)
+scaleDupeBtn.Font = Enum.Font.GothamBold
+scaleDupeBtn.TextSize = 11
+scaleDupeBtn.TextColor3 = Color3.fromRGB(235, 244, 255)
+scaleDupeBtn.Text = "Scale-Dupe Fallback: ON"
+scaleDupeBtn.LayoutOrder = 3
+scaleDupeBtn.Parent = buildPage
+corner(scaleDupeBtn, 7)
+
+scaleDupeBtn.MouseButton1Click:Connect(function()
+	scaleDupeEnabled = not scaleDupeEnabled
+	scaleDupeBtn.Text = scaleDupeEnabled and "Scale-Dupe Fallback: ON" or "Scale-Dupe Fallback: OFF"
+	scaleDupeBtn.BackgroundColor3 = scaleDupeEnabled and Color3.fromRGB(58, 92, 148) or Color3.fromRGB(48, 52, 62)
+end)
+
 local toggleBtn = Instance.new("TextButton")
 toggleBtn.Name = "StartStopAutoBuild"
 toggleBtn.Size = UDim2.new(1, 0, 0, 38)
@@ -1826,7 +1881,7 @@ toggleBtn.Font = Enum.Font.GothamBold
 toggleBtn.TextSize = 13
 toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 toggleBtn.Text = "Start Build"
-toggleBtn.LayoutOrder = 3
+toggleBtn.LayoutOrder = 4
 toggleBtn.Parent = buildPage
 corner(toggleBtn, 8)
 
@@ -2219,6 +2274,11 @@ local function runAutoBuild()
 		return
 	end
 
+	local scaleTool = scaleDupeEnabled and equipTool("ScalingTool") or nil
+	if scaleDupeEnabled then
+		equipTool("BuildingTool")
+	end
+
 	statusLabel.Text = string.format("Centering %d parts...", #entries)
 	local plotOriginCF = getPlotOriginCFrame()
 	local boundsCenter = computeEntryCenter(entries)
@@ -2238,6 +2298,8 @@ local function runAutoBuild()
 	end
 
 	local blockCountCache = {}
+	local sharedCache = scaleDupeEnabled and buildCandidateCache(zone, statusLabel) or nil
+	local totalDupedScale = 0
 	local startClock = os.clock()
 	local lastWindowClock = startClock
 	local lastWindowDone = 0
@@ -2257,12 +2319,13 @@ local function runAutoBuild()
 	end
 
 	statusLabel.Text = string.format("Batch 1/4 Static (%d)...", #staticEntries)
-	local staticOk, staticFail = runConcurrentBatch(
-		staticEntries, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache,
+	local staticOk, staticFail, staticDupe = runConcurrentBatch(
+		staticEntries, buildTool, scaleTool, zonePart, zone, plotOriginCF, boundsCenter, blockCountCache, sharedCache,
 		function(done, total)
 			statusLabel.Text = string.format("B1 Static: %d/%d (%.1f/s)", done, total, formatSpeed(done))
 		end
 	)
+	totalDupedScale += staticDupe
 
 	local funcOk, funcFail = 0, 0
 	if autoBuildRunning and #functionEntries > 0 then
@@ -2271,22 +2334,21 @@ local function runAutoBuild()
 		rollingRate = 0
 		statusLabel.Text = string.format("Batch 2/4 Function (%d)...", #functionEntries)
 		funcOk, funcFail = runConcurrentBatch(
-			functionEntries, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache,
+			functionEntries, buildTool, nil, zonePart, zone, plotOriginCF, boundsCenter, blockCountCache, sharedCache,
 			function(done, total)
 				statusLabel.Text = string.format("B2 Func: %d/%d (%.1f/s)", done, total, formatSpeed(done))
 			end
 		)
 	end
 
-	local sharedCache = nil
 	if autoBuildRunning and (#entries > 0 or #bindings > 0) then
 		sharedCache = buildCandidateCache(zone, statusLabel)
 	end
 
 	if autoBuildRunning and #entries > 0 then
-		local scaleTool = equipTool("ScalingTool")
+		local propScaleTool = equipTool("ScalingTool")
 		statusLabel.Text = string.format("Batch 3/4 Props (%d)...", #entries)
-		applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
+		applyPropertiesBatch(entries, propScaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
 	end
 
 	local appliedBindings = 0
@@ -2302,8 +2364,8 @@ local function runAutoBuild()
 		statusLabel.Text = string.format("Stopped (%d ok, %d fail)", totalPlaced, totalFailed)
 	else
 		statusLabel.Text = string.format(
-			"Done: %d placed, %d fail, %d bind",
-			totalPlaced, totalFailed, appliedBindings
+			"Done: %d placed, %d dupe-scale, %d fail, %d bind",
+			totalPlaced, totalDupedScale, totalFailed, appliedBindings
 		)
 	end
 	setButtonState(false)
