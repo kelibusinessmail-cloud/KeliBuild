@@ -1,3056 +1,570 @@
--- KeliBuild (Universal Format + Bound Function Blocks + Plot-Surface Positioning + High-Speed 4-Batch Build + Redline UI)
+-- KeliBuild Full Controller Script (Hooked to Repurposed Leny-UI)
+local Players = cloneref(game:GetService("Players"))
+local RunService = cloneref(game:GetService("RunService"))
+local UserInputService = cloneref(game:GetService("UserInputService"))
+local HttpService = cloneref(game:GetService("HttpService"))
+local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
+local TweenService = cloneref(game:GetService("TweenService"))
 
-local Players = game:GetService("Players")
-local UserInputService = game:GetService("UserInputService")
-local HttpService = game:GetService("HttpService")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local RunService = game:GetService("RunService")
-
-local player = Players.LocalPlayer
+local localPlayer = Players.LocalPlayer
 local camera = workspace.CurrentCamera
-local blockData = player:WaitForChild("Data")
 
--- Tuning (High throughput + accurate plot positioning)
-local WORKER_COUNT = 64
-local MAX_CONCURRENT_SCALE = 48
-local PROPERTY_YIELD_EVERY = 800
-local CACHE_YIELD_EVERY = 1500
-local GRID_CELL_SIZE = 12
-local ZONE_MARGIN_STUDS = 12
-local UI_UPDATE_INTERVAL = 0.25
-local USE_SURFACE_SPACE_FOR_RF = false
+--// 1. Load or Initialize UI Library
+local UI
+do
+	-- If the UI library is already returned/loaded in the same chunk, use it;
+	-- otherwise load from your local/cached file if available.
+	if typeof(Library) == "table" and typeof(Library.new) == "function" then
+		UI = Library
+	elseif typeof(isfile) == "function" and typeof(readfile) == "function" and isfile("KeliBuild/UI.lua") then
+		UI = loadstring(readfile("KeliBuild/UI.lua"))()
+	else
+		error("KeliBuild: UI Library not found. Ensure the repurposed UI script runs or is saved at KeliBuild/UI.lua")
+	end
+end
 
--- State
-local autoBuildRunning = false
-local previewEnabled = false
-local nudgeAmount = 2
-local rotateStepDeg = 15
-local nudgeOffset = Vector3.zero
-local previewRotation = CFrame.identity
-local currentBoundsCenter = Vector3.zero
-local currentMinY = 0
-local currentPlotOriginCF = CFrame.identity
-
-local selectedFile = "None"
-local selectedBlockEntry = "None"
-local selectedSourceZoneName = nil
-local saveFileNameInput = "ExportedPlot.Build"
-local buildFolderName = "BABFT_Builds"
-local searchQuery = ""
-
-local lastPlacedCount = 0
-local lastFailedCount = 0
-local lastBindingsCount = 0
-local progressRatio = 0
-
-local previewFolder = nil
-local draggerFolder = nil
-local draggerHandles = {}
-local previewEntriesCache = {}
-local parsedBuildCache = {}
-local activeAxisDrag = nil
-local lastDragUpdateClock = 0
-
-local FUNCTION_BLOCK_KEYWORDS = {
-	"wheel", "jet", "thruster", "rocket", "booster", "motor", "servo",
-	"hinge", "spring", "suspension", "seat", "chair", "helm", "pilot",
-	"button", "switch", "lever", "sensor", "cannon", "laser", "turret",
-	"harpoon", "magnet", "balloon", "rotor", "propeller", "wing", "rudder",
+--// 2. KeliBuild State & Configuration
+local State = {
+	AutoBuild = false,
+	Building = false,
+	CancelRequested = false,
+	GhostPreview = false,
+	GhostDraggable = false,
+	ShowGrid = false,
+	SelectedPreset = "3x3 Foundation",
+	CustomBuildJson = "",
+	BatchSize = 25,
+	BatchDelay = 0.03,
+	PlacementCooldown = 0.05,
+	GhostColor = Color3.fromRGB(228, 28, 46),
+	GridCellSize = 4,
+	OriginCFrame = CFrame.new(0, 10, 0),
+	TotalBlocks = 0,
+	PlacedBlocks = 0,
+	CurrentBatch = 0,
 }
 
-local function isFunctionBlockName(blockName)
-	if type(blockName) ~= "string" then return false end
-	local lower = string.lower(blockName)
-	for _, kw in ipairs(FUNCTION_BLOCK_KEYWORDS) do
-		if string.find(lower, kw, 1, true) then
-			return true
+local Connections = {}
+local SpatialGrid = {} -- [cellKey] = { part = BasePart, position = Vector3, data = table }
+local GhostFolder = Instance.new("Folder")
+GhostFolder.Name = "KeliBuild_GhostPreview"
+GhostFolder.Parent = workspace
+
+local GridFolder = Instance.new("Folder")
+GridFolder.Name = "KeliBuild_SpatialGrid"
+GridFolder.Parent = workspace
+
+--// 3. Presets & Build Parsing
+local Presets = {
+	["3x3 Foundation"] = (function()
+		local blocks = {}
+		for x = -1, 1 do
+			for z = -1, 1 do
+				table.insert(blocks, {
+					pos = { x * 4, 0, z * 4 },
+					size = { 4, 1, 4 },
+					material = "SmoothPlastic",
+				})
+			end
 		end
-	end
-	return false
-end
+		return blocks
+	end)(),
 
-local function fmtNum(n)
-	local num = tonumber(n) or 0
-	if math.abs(num - math.floor(num + 0.5)) < 1e-5 then
-		return tostring(math.floor(num + 0.5))
-	end
-	return string.format("%.4f", num):gsub("0+$", ""):gsub("%.$", "")
-end
-
-local function makeV2Entry(id, posVec, rotDegVec, sizeVec, colorVec, props, extra)
-	local p = props or {}
-	local ex = extra or {}
-	local pos = posVec or Vector3.zero
-	local rot = rotDegVec or Vector3.zero
-	local sz = sizeVec or Vector3.one
-	local cl = colorVec or Vector3.one
-
-	local entry = {
-		i = math.floor(tonumber(id) or 1),
-		p = string.format("%s,%s,%s", fmtNum(pos.X), fmtNum(pos.Y), fmtNum(pos.Z)),
-		r = string.format("%s,%s,%s", fmtNum(rot.X), fmtNum(rot.Y), fmtNum(rot.Z)),
-		sz = string.format("%s,%s,%s", fmtNum(sz.X), fmtNum(sz.Y), fmtNum(sz.Z)),
-		cl = string.format("%s,%s,%s", fmtNum(cl.X), fmtNum(cl.Y), fmtNum(cl.Z)),
-		ss = type(p.ss) == "boolean" and p.ss or true,
-		cc = type(p.cc) == "boolean" and p.cc or true,
-		a = type(p.a) == "boolean" and p.a or true,
-		tr = tonumber(p.tr) or 0,
-	}
-	if type(ex.bindId) == "number" then
-		entry.bindId = ex.bindId
-	end
-	if ex.plotRelative == true then
-		entry.rel = true
-	end
-	return entry
-end
-
-local function makeFunctionBinding(id, blockName, posVec, bindData)
-	local b = bindData or {}
-	local pos = posVec or Vector3.zero
-	local out = {
-		Id = math.floor(tonumber(id) or 1),
-		Block = tostring(blockName or ""),
-		Position = string.format("%s,%s,%s", fmtNum(pos.X), fmtNum(pos.Y), fmtNum(pos.Z)),
-		Function = true,
-	}
-	for k, v in pairs(b) do
-		if out[k] == nil then
-			out[k] = v
-		end
-	end
-	return out
-end
-
-local builtInBuilds = {
-	["Preset: 3x3 Pillar"] = {
-		v = 2,
-		b = {
-			GlassBlock = {
-				makeV2Entry(1, Vector3.new(0, 1, 0), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.65, 0.85, 1), { tr = 0.5 }, { plotRelative = true }),
-				makeV2Entry(2, Vector3.new(0, 3, 0), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.65, 0.85, 1), { tr = 0.5 }, { plotRelative = true }),
-				makeV2Entry(3, Vector3.new(0, 5, 0), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.65, 0.85, 1), { tr = 0.5 }, { plotRelative = true }),
-			},
-		},
-		Bindings = {},
-	},
-	["Preset: 5x5 Platform"] = (function()
-		local parts = {}
-		local idCounter = 1
+	["5x5 Arena Floor"] = (function()
+		local blocks = {}
 		for x = -2, 2 do
 			for z = -2, 2 do
-				table.insert(parts, makeV2Entry(
-					idCounter,
-					Vector3.new(x * 2, 0.5, z * 2),
-					Vector3.zero,
-					Vector3.new(2, 1, 2),
-					Vector3.new(0.65, 0.85, 1),
-					{ tr = 0.5 },
-					{ plotRelative = true }
-				))
-				idCounter += 1
+				table.insert(blocks, {
+					pos = { x * 4, 0, z * 4 },
+					size = { 4, 1, 4 },
+					material = "Concrete",
+				})
 			end
 		end
-		return {
-			v = 2,
-			b = {
-				GlassBlock = parts,
-			},
-			Bindings = {},
-		}
+		return blocks
 	end)(),
-	["Preset: Bound Function Rig"] = {
-		v = 2,
-		b = {
-			WoodBlock = {
-				makeV2Entry(1, Vector3.new(0, 0.5, 0), Vector3.zero, Vector3.new(4, 1, 6), Vector3.new(0.55, 0.35, 0.2), {}, { plotRelative = true }),
-			},
-			Seat = {
-				makeV2Entry(2, Vector3.new(0, 1.5, 0), Vector3.zero, Vector3.new(2, 1, 2), Vector3.new(0.85, 0.2, 0.2), {}, { bindId = 1, plotRelative = true }),
-			},
-			JetTurbine = {
-				makeV2Entry(3, Vector3.new(-1.5, 2, 3), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.2, 0.65, 0.95), {}, { bindId = 2, plotRelative = true }),
-				makeV2Entry(4, Vector3.new(1.5, 2, 3), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.2, 0.65, 0.95), {}, { bindId = 3, plotRelative = true }),
-			},
-		},
-		Bindings = {
-			makeFunctionBinding(1, "Seat", Vector3.new(0, 1.5, 0), {
-				Channel = "Main",
-				Throttle = 1,
-				Mode = "Pilot",
-			}),
-			makeFunctionBinding(2, "JetTurbine", Vector3.new(-1.5, 2, 3), {
-				Channel = "Main",
-				Key = "W",
-				Thrust = 100,
-				BoundToId = 2,
-			}),
-			makeFunctionBinding(3, "JetTurbine", Vector3.new(1.5, 2, 3), {
-				Channel = "Main",
-				Key = "W",
-				Thrust = 100,
-				BoundToId = 3,
-			}),
-		},
-	},
+
+	["Watchtower Frame"] = (function()
+		local blocks = {}
+		local corners = { { -6, -6 }, { 6, -6 }, { -6, 6 }, { 6, 6 } }
+		for y = 0, 16, 4 do
+			for _, c in ipairs(corners) do
+				table.insert(blocks, {
+					pos = { c[1], y, c[2] },
+					size = { 2, 4, 2 },
+					material = "Metal",
+				})
+			end
+		end
+		return blocks
+	end)(),
 }
 
--- Character & Tool Helpers
-local function getCharacter()
-	return player.Character
+local function getGridKey(pos: Vector3, cellSize: number): string
+	local gx = math.floor((pos.X / cellSize) + 0.5)
+	local gy = math.floor((pos.Y / cellSize) + 0.5)
+	local gz = math.floor((pos.Z / cellSize) + 0.5)
+	return string.format("%d:%d:%d", gx, gy, gz)
 end
 
-local function getHRP()
-	local char = getCharacter()
-	return char and char:FindFirstChild("HumanoidRootPart")
+local function clearGridVisuals()
+	for _, child in ipairs(GridFolder:GetChildren()) do
+		child:Destroy()
+	end
 end
 
-local function findToolAnywhere(toolName)
-	local char = getCharacter()
-	if char then
-		local t = char:FindFirstChild(toolName)
-		if t then return t end
-	end
-	local bp = player:FindFirstChild("Backpack")
-	if bp then
-		local t = bp:FindFirstChild(toolName)
-		if t then return t end
-	end
-	return nil
-end
+local function rebuildSpatialGrid(blocks)
+	table.clear(SpatialGrid)
+	clearGridVisuals()
 
-local function equipTool(toolName)
-	local char = getCharacter()
-	if not char then return nil end
-
-	local equipped = char:FindFirstChild(toolName)
-	if equipped and equipped:FindFirstChild("RF") then
-		return equipped
-	end
-
-	local tool = findToolAnywhere(toolName)
-	if not tool then return nil end
-
-	local humanoid = char:FindFirstChildOfClass("Humanoid")
-	if humanoid and tool.Parent ~= char then
-		pcall(function()
-			humanoid:EquipTool(tool)
-		end)
-		for _ = 1, 3 do
-			if char:FindFirstChild(toolName) then
-				break
-			end
-			RunService.Heartbeat:Wait()
-		end
-	end
-	return char:FindFirstChild(toolName) or tool
-end
-
--- Zone, Plot Anchor & Block Helpers
-local function getBlockCount(name)
-	if type(name) ~= "string" or name == "" then return 0 end
-	local item = blockData:FindFirstChild(name)
-	return item and item.Value or 0
-end
-
-local function getZonePart(zone)
-	if not zone then return nil end
-	if zone:IsA("BasePart") then return zone end
-	if zone:IsA("Model") then
-		local bestPart = zone.PrimaryPart
-		local bestArea = bestPart and (bestPart.Size.X * bestPart.Size.Z) or -1
-		for _, desc in ipairs(zone:GetDescendants()) do
-			if desc:IsA("BasePart") then
-				local n = string.lower(desc.Name)
-				if string.find(n, "plot", 1, true) or string.find(n, "zone", 1, true) or string.find(n, "base", 1, true) or string.find(n, "ground", 1, true) then
-					local area = desc.Size.X * desc.Size.Z
-					if area > bestArea then
-						bestArea = area
-						bestPart = desc
-					end
-				elseif not bestPart then
-					bestPart = desc
-					bestArea = desc.Size.X * desc.Size.Z
-				end
-			end
-		end
-		return bestPart
-	end
-	return nil
-end
-
-local function getPlayerZone()
-	local zoneName = tostring(player.TeamColor) .. "Zone"
-	local zone = workspace:FindFirstChild(zoneName)
-	if zone then return zone end
-	for _, v in ipairs(workspace:GetChildren()) do
-		local tc = v:FindFirstChild("TeamColor")
-		if tc and tc.Value == player.TeamColor then
-			return v
-		end
-	end
-	return nil
-end
-
-local function getAllZones(excludeOwn)
-	local ownZone = getPlayerZone()
-	local zones = {}
-	for _, obj in ipairs(workspace:GetChildren()) do
-		if string.find(obj.Name, "Zone") and getZonePart(obj) then
-			if not excludeOwn or obj ~= ownZone then
-				table.insert(zones, obj)
-			end
-		end
-	end
-	table.sort(zones, function(a, b)
-		return a.Name < b.Name
-	end)
-	return zones
-end
-
-local function isPointInZoneXZ(pos, zonePart, extraMargin)
-	if not zonePart then return false end
-	local localPos = zonePart.CFrame:PointToObjectSpace(pos)
-	local margin = extraMargin or ZONE_MARGIN_STUDS
-	local halfX = (zonePart.Size.X * 0.5) + margin
-	local halfZ = (zonePart.Size.Z * 0.5) + margin
-	return math.abs(localPos.X) <= halfX and math.abs(localPos.Z) <= halfZ
-end
-
-local function getPlotSurfaceCFrame(zonePartOverride)
-	local zonePart = zonePartOverride or getZonePart(getPlayerZone())
-	if zonePart then
-		return zonePart.CFrame * CFrame.new(0, zonePart.Size.Y * 0.5, 0)
-	end
-	local hrp = getHRP()
-	if hrp then
-		return CFrame.new(hrp.Position)
-	end
-	return CFrame.identity
-end
-
-local function computeEntryBounds(entries)
-	if not entries or #entries == 0 then
-		return Vector3.zero, 0
-	end
-	local minX, minY, minZ = math.huge, math.huge, math.huge
-	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
-	for i, item in ipairs(entries) do
-		local pos = item.cf.Position
-		local halfH = ((item.size and item.size.Y) or 1) * 0.5
-		if pos.X < minX then minX = pos.X end
-		if (pos.Y - halfH) < minY then minY = pos.Y - halfH end
-		if pos.Z < minZ then minZ = pos.Z end
-		if pos.X > maxX then maxX = pos.X end
-		if pos.Y > maxY then maxY = pos.Y end
-		if pos.Z > maxZ then maxZ = pos.Z end
-		if i % 6000 == 0 then
-			RunService.Heartbeat:Wait()
-		end
-	end
-	return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5), minY
-end
-
-local function getAnchoredCFrame(item, plotSurfaceCF, boundsCenter, minY)
-	local transformCF = CFrame.new(nudgeOffset) * previewRotation
-
-	if item.isPlotRelative then
-		return plotSurfaceCF * transformCF * item.cf
-	end
-
-	local anchorLocalOffset = Vector3.new(boundsCenter.X, minY or 0, boundsCenter.Z)
-	local localFromAnchor = item.cf.Position - anchorLocalOffset
-	local rotatedLocalPos = transformCF:VectorToWorldSpace(localFromAnchor)
-	local worldPos = plotSurfaceCF:PointToWorldSpace(rotatedLocalPos)
-	local worldRot = previewRotation * item.cf.Rotation
-	return CFrame.new(worldPos) * worldRot
-end
-
-local function getTargetPart(instanceObj)
-	if not instanceObj then return nil end
-	if instanceObj:IsA("BasePart") then
-		return instanceObj
-	end
-	if instanceObj:IsA("Model") then
-		if instanceObj.PrimaryPart then
-			return instanceObj.PrimaryPart
-		end
-		return instanceObj:FindFirstChildWhichIsA("BasePart", true)
-	end
-	return nil
-end
-
-local function getScalableObject(partOrModel)
-	if not partOrModel then return nil end
-	if partOrModel:IsA("Model") and partOrModel.PrimaryPart then
-		return partOrModel
-	end
-	if partOrModel:IsA("BasePart") then
-		if partOrModel.Parent and partOrModel.Parent:IsA("Model") and partOrModel.Parent.PrimaryPart == partOrModel then
-			return partOrModel.Parent
-		end
-		return partOrModel
-	end
-	return partOrModel
-end
-
--- Fast Spatial Grid Bucket Cache
-local function cellKeyFromPos(pos)
-	return string.format(
-		"%d:%d:%d",
-		math.floor(pos.X / GRID_CELL_SIZE),
-		math.floor(pos.Y / GRID_CELL_SIZE),
-		math.floor(pos.Z / GRID_CELL_SIZE)
-	)
-end
-
-local function buildCandidateCache(zone, statusLabel)
-	local byName = {}
-	local byCellAndName = {}
-	local roots = {}
-	local blocksFolder = workspace:FindFirstChild("Blocks")
-	if blocksFolder then
-		table.insert(roots, blocksFolder)
-	end
-	if zone and zone ~= blocksFolder then
-		table.insert(roots, zone)
-	end
-
-	local scanned = 0
-	for _, root in ipairs(roots) do
-		for _, desc in ipairs(root:GetDescendants()) do
-			if desc:IsA("BasePart") or (desc:IsA("Model") and desc.PrimaryPart) then
-				local anchorPart = desc:IsA("BasePart") and desc or desc.PrimaryPart
-				local rec = {
-					obj = getScalableObject(desc),
-					part = anchorPart,
-				}
-				local bName = desc.Name
-				local list = byName[bName]
-				if not list then
-					list = {}
-					byName[bName] = list
-				end
-				table.insert(list, rec)
-
-				local cKey = cellKeyFromPos(anchorPart.Position)
-				local cellMap = byCellAndName[cKey]
-				if not cellMap then
-					cellMap = {}
-					byCellAndName[cKey] = cellMap
-				end
-				local cellList = cellMap[bName]
-				if not cellList then
-					cellList = {}
-					cellMap[bName] = cellList
-				end
-				table.insert(cellList, rec)
-
-				scanned += 1
-				if scanned % CACHE_YIELD_EVERY == 0 then
-					if statusLabel then
-						statusLabel.Text = string.format("Indexing parts: %d...", scanned)
-					end
-					RunService.Heartbeat:Wait()
-				end
-			end
-		end
-	end
-
-	return {
-		byName = byName,
-		byCellAndName = byCellAndName,
-	}
-end
-
-local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
-	if not cache or not blockName or blockName == "" then return nil end
-	local maxDistSq = (maxDist or 6) ^ 2
-	local bestObj = nil
-	local bestDistSq = maxDistSq
-
-	local cx = math.floor(targetPos.X / GRID_CELL_SIZE)
-	local cy = math.floor(targetPos.Y / GRID_CELL_SIZE)
-	local cz = math.floor(targetPos.Z / GRID_CELL_SIZE)
-
-	local exactMap = cache.byCellAndName[string.format("%d:%d:%d", cx, cy, cz)]
-	local exactList = exactMap and exactMap[blockName]
-	if exactList then
-		for _, entry in ipairs(exactList) do
-			local part = entry.part
-			if part and part.Parent then
-				local dx = part.Position.X - targetPos.X
-				local dy = part.Position.Y - targetPos.Y
-				local dz = part.Position.Z - targetPos.Z
-				local dSq = dx * dx + dy * dy + dz * dz
-				if dSq <= bestDistSq then
-					bestDistSq = dSq
-					bestObj = entry.obj
-				end
-			end
-		end
-		if bestObj and bestDistSq <= 0.25 then
-			return bestObj
-		end
-	end
-
-	local step = math.max(1, math.ceil((maxDist or 6) / GRID_CELL_SIZE))
-	for dx = -step, step do
-		for dy = -step, step do
-			for dz = -step, step do
-				if not (dx == 0 and dy == 0 and dz == 0) then
-					local cellMap = cache.byCellAndName[string.format("%d:%d:%d", cx + dx, cy + dy, cz + dz)]
-					local cellList = cellMap and cellMap[blockName]
-					if cellList then
-						for _, entry in ipairs(cellList) do
-							local part = entry.part
-							if part and part.Parent then
-								local vx = part.Position.X - targetPos.X
-								local vy = part.Position.Y - targetPos.Y
-								local vz = part.Position.Z - targetPos.Z
-								local dSq = vx * vx + vy * vy + vz * vz
-								if dSq <= bestDistSq then
-									bestDistSq = dSq
-									bestObj = entry.obj
-								end
-							end
-						end
-					end
-				end
-			end
-		end
-	end
-
-	return bestObj
-end
-
--- Forward UI hook set once UI is built
-local setProgressBar = function(_) end
-local refreshStatsSummary = function() end
-
--- High-Throughput Worker Pool Batch Runner
-local function runConcurrentBatch(items, buildTool, zonePart, plotSurfaceCF, boundsCenter, minY, blockCountCache, onItemDone)
-	local total = #items
-	if total == 0 then return 0, 0 end
-	local rf = buildTool and buildTool:FindFirstChild("RF")
-	if not rf or not zonePart then
-		return 0, total
-	end
-
-	local spaceAnchorCF = USE_SURFACE_SPACE_FOR_RF and plotSurfaceCF or zonePart.CFrame
-	local jobs = table.create(total)
-
-	for i = 1, total do
-		local item = items[i]
-		local bName = item.block
-		if blockCountCache[bName] == nil then
-			blockCountCache[bName] = getBlockCount(bName)
-		end
-		local ownedCount = blockCountCache[bName] or 1
-		local targetCF = getAnchoredCFrame(item, plotSurfaceCF, boundsCenter, minY)
-		local relCF = spaceAnchorCF:ToObjectSpace(targetCF)
-		local countArg = ownedCount > 0 and ownedCount or 1
-		local anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true
-
-		jobs[i] = {
-			bName = bName,
-			countArg = countArg,
-			relCF = relCF,
-			anchored = anchored,
-			targetCF = targetCF,
+	local cellSize = math.max(1, State.GridCellSize)
+	for _, b in ipairs(blocks) do
+		local worldPos = State.OriginCFrame:PointToWorldSpace(Vector3.new(b.pos[1], b.pos[2], b.pos[3]))
+		local key = getGridKey(worldPos, cellSize)
+		SpatialGrid[key] = {
+			position = worldPos,
+			data = b,
 		}
-	end
 
-	local nextIndex = 1
-	local liveWorkers = 0
-	local finishedCount = 0
-	local okCount = 0
-	local failCount = 0
-	local lastUiClock = os.clock()
-
-	local function workerLoop()
-		liveWorkers += 1
-		while autoBuildRunning do
-			local idx = nextIndex
-			if idx > total then
-				break
-			end
-			nextIndex = idx + 1
-
-			local job = jobs[idx]
-			local ok, res = pcall(rf.InvokeServer, rf, job.bName, job.countArg, zonePart, job.relCF, job.anchored, job.targetCF, false)
-			if ok and res ~= false then
-				okCount += 1
-			else
-				failCount += 1
-			end
-			finishedCount += 1
+		if State.ShowGrid then
+			local box = Instance.new("Part")
+			box.Name = "GridCell"
+			box.Anchored = true
+			box.CanCollide = false
+			box.CastShadow = false
+			box.Material = Enum.Material.ForceField
+			box.Color = State.GhostColor
+			box.Transparency = 0.72
+			box.Size = Vector3.new(cellSize, cellSize, cellSize)
+			box.CFrame = CFrame.new(worldPos)
+			box.Parent = GridFolder
 		end
-		liveWorkers -= 1
-	end
-
-	local poolSize = math.min(WORKER_COUNT, total)
-	for _ = 1, poolSize do
-		if not autoBuildRunning then break end
-		task.spawn(workerLoop)
-	end
-
-	while finishedCount < total and (autoBuildRunning or liveWorkers > 0) do
-		local now = os.clock()
-		if onItemDone and (now - lastUiClock) >= UI_UPDATE_INTERVAL then
-			lastUiClock = now
-			onItemDone(finishedCount, total)
-		end
-		RunService.Heartbeat:Wait()
-	end
-
-	if not autoBuildRunning and nextIndex <= total then
-		local remaining = total - nextIndex + 1
-		failCount += remaining
-		finishedCount += remaining
-	end
-
-	if onItemDone then
-		onItemDone(total, total)
-	end
-	return okCount, failCount
-end
-
--- Batch 3: Properties & Scaling
-local function applyPropertiesBatch(entries, scaleTool, zone, plotSurfaceCF, boundsCenter, minY, sharedCache, statusLabel)
-	local total = #entries
-	if total == 0 then return end
-	local cache = sharedCache or buildCandidateCache(zone, statusLabel)
-	local scaleRF = scaleTool and scaleTool:FindFirstChild("RF")
-	local activeScale = 0
-	local lastUiClock = os.clock()
-
-	for idx, item in ipairs(entries) do
-		if not autoBuildRunning then break end
-
-		local targetCF = getAnchoredCFrame(item, plotSurfaceCF, boundsCenter, minY)
-		local targetObj = findCachedBlockNear(cache, item.block, targetCF.Position, 6)
-		if targetObj then
-			local part = getTargetPart(targetObj)
-			local props = item.props
-
-			if typeof(item.size) == "Vector3" and scaleRF then
-				if not part or (part.Size - item.size).Magnitude > 0.01 then
-					while activeScale >= MAX_CONCURRENT_SCALE and autoBuildRunning do
-						RunService.Heartbeat:Wait()
-					end
-					if autoBuildRunning then
-						activeScale += 1
-						task.spawn(function()
-							pcall(scaleRF.InvokeServer, scaleRF, targetObj, item.size, targetCF)
-							activeScale -= 1
-						end)
-					end
-				end
-			end
-
-			if part and props then
-				if typeof(props.Color) == "Color3" and part.Color ~= props.Color then
-					part.Color = props.Color
-				end
-				if type(props.Anchored) == "boolean" and part.Anchored ~= props.Anchored then
-					part.Anchored = props.Anchored
-				end
-				if type(props.Transparency) == "number" then
-					local clamped = math.clamp(props.Transparency, 0, 1)
-					if math.abs(part.Transparency - clamped) > 0.001 then
-						part.Transparency = clamped
-					end
-				end
-				if type(props.CanCollide) == "boolean" and part.CanCollide ~= props.CanCollide then
-					part.CanCollide = props.CanCollide
-				end
-				if type(props.CastShadow) == "boolean" and part.CastShadow ~= props.CastShadow then
-					part.CastShadow = props.CastShadow
-				end
-				if typeof(props.Material) == "EnumItem" and props.Material.EnumType == Enum.Material and part.Material ~= props.Material then
-					part.Material = props.Material
-				end
-			end
-
-			if item.bindId ~= nil then
-				targetObj:SetAttribute("FunctionBindId", item.bindId)
-				targetObj:SetAttribute("IsFunctionBlock", item.isFunction == true)
-			end
-		end
-
-		if idx % PROPERTY_YIELD_EVERY == 0 then
-			local now = os.clock()
-			if statusLabel and (now - lastUiClock) >= UI_UPDATE_INTERVAL then
-				lastUiClock = now
-				statusLabel.Text = string.format("Batch 3/4 Props: %d/%d", idx, total)
-			end
-			RunService.Heartbeat:Wait()
-		end
-	end
-
-	while activeScale > 0 do
-		RunService.Heartbeat:Wait()
 	end
 end
 
--- Universal Format Parsers & Normalizers
-local function pickField(tbl, keys)
-	if type(tbl) ~= "table" then return nil end
-	for _, key in ipairs(keys) do
-		if tbl[key] ~= nil then
-			return tbl[key]
-		end
-	end
-	local lowerMap = {}
-	for k, v in pairs(tbl) do
-		if type(k) == "string" then
-			lowerMap[string.lower(k)] = v
-		end
-	end
-	for _, key in ipairs(keys) do
-		local found = lowerMap[string.lower(key)]
-		if found ~= nil then
-			return found
-		end
-	end
-	return nil
-end
-
-local function parseBoolFlexible(val)
-	if type(val) == "boolean" then return val end
-	if type(val) == "number" then return val ~= 0 end
-	if type(val) == "string" then
-		local s = string.lower(val:match("^%s*(.-)%s*$") or "")
-		if s == "true" or s == "1" or s == "yes" or s == "on" then
-			return true
-		elseif s == "false" or s == "0" or s == "no" or s == "off" then
-			return false
-		end
-	end
-	return nil
-end
-
-local function parseCsv3(val)
-	if typeof(val) == "Vector3" then return val end
-	if typeof(val) == "CFrame" then return val.Position end
-	if type(val) == "string" then
-		local cleaned = val:gsub("^[Vv]ector3%.new%s*%(", ""):gsub("%)$", ""):gsub("[%(%)%[%]]", "")
-		local parts = string.split(cleaned, ",")
-		if #parts >= 3 then
-			local x = tonumber(parts[1]:match("^%s*(.-)%s*$"))
-			local y = tonumber(parts[2]:match("^%s*(.-)%s*$"))
-			local z = tonumber(parts[3]:match("^%s*(.-)%s*$"))
-			if x and y and z then
-				return Vector3.new(x, y, z)
-			end
-		end
-	elseif type(val) == "table" then
-		local x = tonumber(val[1] or val.x or val.X)
-		local y = tonumber(val[2] or val.y or val.Y)
-		local z = tonumber(val[3] or val.z or val.Z)
-		if x and y and z then
-			return Vector3.new(x, y, z)
-		end
-	end
-	return nil
-end
-
-local function parseVec3WithAxisFallback(tbl, val, xKeys, yKeys, zKeys)
-	local direct = parseCsv3(val)
-	if direct then return direct end
-	if type(tbl) == "table" then
-		local x = tonumber(pickField(tbl, xKeys))
-		local y = tonumber(pickField(tbl, yKeys))
-		local z = tonumber(pickField(tbl, zKeys))
-		if x and y and z then
-			return Vector3.new(x, y, z)
-		end
-	end
-	return nil
-end
-
-local function parseColorCl(val)
-	if typeof(val) == "Color3" then return val end
-	if type(val) == "string" then
-		local trimmed = val:match("^%s*(.-)%s*$") or ""
-		local hex = trimmed:match("^#?(%x%x%x%x%x%x)$")
-		if hex then
-			return Color3.fromRGB(
-				tonumber(hex:sub(1, 2), 16) or 255,
-				tonumber(hex:sub(3, 4), 16) or 255,
-				tonumber(hex:sub(5, 6), 16) or 255
-			)
-		end
-		local b3 = trimmed:match("^#?(%x%x%x)$")
-		if b3 then
-			return Color3.fromRGB(
-				tonumber(b3:sub(1, 1) .. b3:sub(1, 1), 16) or 255,
-				tonumber(b3:sub(2, 2) .. b3:sub(2, 2), 16) or 255,
-				tonumber(b3:sub(3, 3) .. b3:sub(3, 3), 16) or 255
-			)
-		end
-	end
-	local vec = parseCsv3(val)
-	if not vec then return nil end
-	if vec.X > 1 or vec.Y > 1 or vec.Z > 1 then
-		return Color3.fromRGB(
-			math.clamp(vec.X, 0, 255),
-			math.clamp(vec.Y, 0, 255),
-			math.clamp(vec.Z, 0, 255)
-		)
-	end
-	return Color3.new(
-		math.clamp(vec.X, 0, 1),
-		math.clamp(vec.Y, 0, 1),
-		math.clamp(vec.Z, 0, 1)
-	)
-end
-
-local function parseMaterialFlexible(val)
-	if typeof(val) == "EnumItem" and val.EnumType == Enum.Material then return val end
-	if type(val) == "string" then
-		local cleanName = val:gsub("^Enum%.Material%.", "")
-		for _, item in ipairs(Enum.Material:GetEnumItems()) do
-			if string.lower(item.Name) == string.lower(cleanName) then
-				return item
-			end
-		end
-	end
-	return nil
-end
-
-local function rotDegToCFrame(rotVec)
-	local r = rotVec or Vector3.zero
-	return CFrame.Angles(math.rad(r.X), math.rad(r.Y), math.rad(r.Z))
-end
-
-local function cframeToRotDeg(cf)
-	local rx, ry, rz = cf:ToEulerAnglesXYZ()
-	return Vector3.new(math.deg(rx), math.deg(ry), math.deg(rz))
-end
-
-local function normalizePartRecord(part, fallbackBlockName, fallbackId)
-	if type(part) ~= "table" then return nil end
-
-	local rawName = pickField(part, {
-		"block", "Block", "blockName", "BlockName", "Name", "name",
-		"Type", "type", "ClassName", "className", "PartName", "partName", "Id", "id"
-	})
-	local blockName = (type(rawName) == "string" and rawName ~= "") and rawName or fallbackBlockName
-	if type(blockName) ~= "string" or blockName == "" then
-		return nil
-	end
-
-	local cf = nil
-	local rawCF = pickField(part, { "CFrame", "cframe", "cf", "CF", "Transform", "transform" })
-	if typeof(rawCF) == "CFrame" then
-		cf = rawCF
-	elseif type(rawCF) == "table" and #rawCF >= 12 then
-		cf = CFrame.new(table.unpack(rawCF, 1, 12))
-	end
-
-	if not cf then
-		local rawPos = pickField(part, { "p", "pos", "Pos", "Position", "position", "Origin", "origin", "Location", "location" })
-		local posVec = parseVec3WithAxisFallback(part, rawPos, { "px", "x", "X" }, { "py", "y", "Y" }, { "pz", "z", "Z" })
-		if not posVec then return nil end
-
-		local rawRot = pickField(part, { "r", "rot", "Rot", "Rotation", "rotation", "Orientation", "orientation", "Angles", "angles" })
-		local rotVec = parseVec3WithAxisFallback(part, rawRot, { "rx", "ox", "pitch" }, { "ry", "oy", "yaw" }, { "rz", "oz", "roll" }) or Vector3.zero
-		cf = CFrame.new(posVec) * rotDegToCFrame(rotVec)
-	end
-
-	local rawSize = pickField(part, { "sz", "size", "Size", "scale", "Scale", "extents", "Extents", "Dimensions", "dimensions" })
-	local sizeVec = parseVec3WithAxisFallback(part, rawSize, { "sx", "wx", "width" }, { "sy", "hy", "height" }, { "sz", "lz", "length", "depth" }) or Vector3.one
-
-	local colorVal = parseColorCl(pickField(part, { "cl", "color", "Color", "Color3", "col", "tint", "rgb", "RGB", "Hex", "hex" }))
-	local rawAnchored = pickField(part, { "a", "anchored", "Anchored", "isAnchored" })
-	local rawCollide = pickField(part, { "cc", "canCollide", "CanCollide", "collide", "Collide" })
-	local rawShadow = pickField(part, { "ss", "castShadow", "CastShadow", "shadow", "Shadow" })
-	local rawTrans = pickField(part, { "tr", "transparency", "Transparency", "trans" })
-	local rawAlpha = pickField(part, { "alpha", "Alpha", "opacity", "Opacity" })
-	local rawMat = pickField(part, { "mat", "material", "Material" })
-	local rawBindId = pickField(part, { "bindId", "BindId", "bindingId", "BindingId", "BoundToId", "boundToId" })
-	local isPlotRelative = parseBoolFlexible(pickField(part, { "rel", "relative", "isPlotRelative" })) == true
-
-	local transparency = tonumber(rawTrans)
-	if transparency == nil and tonumber(rawAlpha) ~= nil then
-		transparency = 1 - math.clamp(tonumber(rawAlpha), 0, 1)
-	end
-
-	local rawId = pickField(part, { "i", "index", "Index", "Order", "order", "ID", "id" })
-	local numericId = tonumber(rawId) or fallbackId or math.huge
-
-	return {
-		id = numericId,
-		block = blockName,
-		isFunction = isFunctionBlockName(blockName),
-		isPlotRelative = isPlotRelative,
-		bindId = tonumber(rawBindId),
-		cf = cf,
-		size = sizeVec,
-		props = {
-			Color = colorVal,
-			Anchored = parseBoolFlexible(rawAnchored),
-			Transparency = transparency,
-			CanCollide = parseBoolFlexible(rawCollide),
-			CastShadow = parseBoolFlexible(rawShadow),
-			Material = parseMaterialFlexible(rawMat),
-		},
-	}
-end
-
-local function extractBindings(rawTable)
-	if type(rawTable) ~= "table" then return {} end
-	local rawBinds = pickField(rawTable, {
-		"Bindings", "bindings", "FunctionBindings", "functionBindings",
-		"Connections", "connections", "Links", "links", "Wiring", "wiring"
-	})
-	if type(rawBinds) ~= "table" then return {} end
-	local out = {}
-	for _, b in pairs(rawBinds) do
-		if type(b) == "table" then
-			table.insert(out, b)
-		end
-	end
-	return out
-end
-
--- Batch 4: Bound Function Blocks & Bindings Using Spatial Cache
-local function applyBindingsBatch(bindings, entries, plotSurfaceCF, boundsCenter, minY, zone, sharedCache)
-	if type(bindings) ~= "table" or #bindings == 0 then
-		return 0
-	end
-	local cache = sharedCache or buildCandidateCache(zone)
-	local applied = 0
-	local transformCF = CFrame.new(nudgeOffset) * previewRotation
-
-	local entryById = {}
-	if type(entries) == "table" then
-		for _, item in ipairs(entries) do
-			if item.id ~= nil then
-				entryById[item.id] = item
-			end
-			if item.bindId ~= nil then
-				entryById[item.bindId] = item
-			end
-		end
-	end
-
-	for idx, bind in ipairs(bindings) do
-		if not autoBuildRunning then break end
-		if type(bind) == "table" then
-			local bName = tostring(pickField(bind, { "Block", "block", "BlockName", "blockName", "Name", "name", "Target", "target" }) or "")
-			local bPos = pickField(bind, { "Position", "position", "pos", "p", "Origin", "origin" })
-			local refId = tonumber(pickField(bind, { "BoundToId", "boundToId", "BindId", "bindId", "Id", "id" }))
-
-			local targetCF = nil
-			local posVec = parseCsv3(bPos)
-			if posVec then
-				local rotatedPos = transformCF:VectorToWorldSpace(posVec)
-				targetCF = CFrame.new(plotSurfaceCF:PointToWorldSpace(rotatedPos)) * previewRotation
-			elseif refId and entryById[refId] then
-				local refItem = entryById[refId]
-				if bName == "" then bName = refItem.block end
-				targetCF = getAnchoredCFrame(refItem, plotSurfaceCF, boundsCenter, minY)
-			end
-
-			local targetObj = nil
-			if targetCF and bName ~= "" then
-				targetObj = findCachedBlockNear(cache, bName, targetCF.Position, 8)
-			end
-			if not targetObj and bName ~= "" and cache.byName[bName] and cache.byName[bName][1] then
-				targetObj = cache.byName[bName][1].obj
-			end
-
-			if targetObj then
-				targetObj:SetAttribute("HasFunctionBinding", true)
-				targetObj:SetAttribute("IsFunctionBlock", isFunctionBlockName(bName) or bind.Function == true)
-				if refId then
-					targetObj:SetAttribute("BindingIndex", refId)
-				else
-					targetObj:SetAttribute("BindingIndex", idx)
-				end
-
-				for k, v in pairs(bind) do
-					if k ~= "Block" and k ~= "block" and k ~= "BlockName" and k ~= "blockName" and k ~= "Name"
-						and k ~= "Position" and k ~= "position" and k ~= "pos" and k ~= "p" and k ~= "Origin" then
-						if type(v) == "table" then
-							local okEnc, encoded = pcall(HttpService.JSONEncode, HttpService, v)
-							if okEnc then
-								targetObj:SetAttribute("Binding_" .. tostring(k), encoded)
-							end
-						elseif typeof(v) ~= "Instance" and typeof(v) ~= "function" then
-							targetObj:SetAttribute("Binding_" .. tostring(k), v)
-						end
-					end
-				end
-				applied += 1
-			end
-		end
-	end
-	return applied
-end
-
-local function normalizeUniversalBuild(rawData)
-	if type(rawData) ~= "table" then return nil, nil end
-
-	local normalized = {}
-	local autoId = 1
-
-	local function pushPart(partTbl, fallbackBlock)
-		local item = normalizePartRecord(partTbl, fallbackBlock, autoId)
-		if item then
-			autoId += 1
-			table.insert(normalized, item)
-			if #normalized % 5000 == 0 then
-				RunService.Heartbeat:Wait()
-			end
-		end
-	end
-
-	local keyedGroups = pickField(rawData, { "b", "blocksByType", "BlocksByType", "groups", "Groups" })
-	if type(keyedGroups) == "table" then
-		for blockKey, groupVal in pairs(keyedGroups) do
-			if type(blockKey) == "string" and blockKey ~= "" and type(groupVal) == "table" then
-				if #groupVal > 0 then
-					for _, partEntry in ipairs(groupVal) do
-						pushPart(partEntry, blockKey)
-					end
-				else
-					pushPart(groupVal, blockKey)
-				end
-			end
-		end
-	end
-
-	if #normalized == 0 then
-		local listContainer = pickField(rawData, {
-			"blocks", "Blocks", "parts", "Parts", "items", "Items",
-			"entries", "Entries", "objects", "Objects", "instances", "Instances",
-			"nodes", "Nodes", "children", "Children", "models", "Models", "data", "Data"
-		})
-		if type(listContainer) == "table" then
-			if #listContainer > 0 then
-				for _, entry in ipairs(listContainer) do
-					pushPart(entry, nil)
-				end
-			else
-				for k, v in pairs(listContainer) do
-					if type(v) == "table" then
-						pushPart(v, type(k) == "string" and k or nil)
-					end
-				end
-			end
-		end
-	end
-
-	if #normalized == 0 and #rawData > 0 then
-		for _, entry in ipairs(rawData) do
-			pushPart(entry, nil)
-		end
-	end
-
-	if #normalized == 0 then
-		local ignoredKeys = {
-			v = true, version = true, meta = true, metadata = true,
-			bindings = true, functionbindings = true, connections = true, links = true, wiring = true,
-			name = true, author = true, anchor = true, origin = true,
-		}
-		for k, v in pairs(rawData) do
-			if type(k) == "string" and not ignoredKeys[string.lower(k)] and type(v) == "table" then
-				if #v > 0 then
-					for _, partEntry in ipairs(v) do
-						pushPart(partEntry, k)
-					end
-				elseif pickField(v, { "p", "pos", "Position", "x", "X", "CFrame", "cf" }) ~= nil then
-					pushPart(v, k)
-				end
-			end
-		end
-	end
-
-	if #normalized == 0 then return nil, nil end
-
-	table.sort(normalized, function(a, b)
-		if a.id == b.id then
-			return a.block < b.block
-		end
-		return a.id < b.id
-	end)
-
-	return normalized, extractBindings(rawData)
-end
-
-local function parseLineFormatFallback(rawText)
-	if type(rawText) ~= "string" then return nil end
-	local items = {}
-	local idx = 1
-	for line in rawText:gmatch("[^\r\n]+") do
-		local trimmed = line:match("^%s*(.-)%s*$")
-		if trimmed ~= "" and not trimmed:match("^%-%-") and not trimmed:match("^#") and not trimmed:match("^//") then
-			local sep = trimmed:find("|", 1, true) and "|" or (trimmed:find(";", 1, true) and ";" or nil)
-			if sep then
-				local cols = {}
-				for c in (trimmed .. sep):gmatch("(.-)%" .. sep) do
-					table.insert(cols, c:match("^%s*(.-)%s*$"))
-				end
-				if #cols >= 2 then
-					local bName = cols[1]
-					local posVec = parseCsv3(cols[2])
-					local sizeVec = cols[3] and parseCsv3(cols[3]) or Vector3.one
-					local rotVec = cols[4] and parseCsv3(cols[4]) or Vector3.zero
-					local colorVal = cols[5] and parseColorCl(cols[5]) or nil
-					local transVal = cols[6] and tonumber(cols[6]) or nil
-					if bName ~= "" and posVec then
-						table.insert(items, {
-							id = idx,
-							block = bName,
-							isFunction = isFunctionBlockName(bName),
-							cf = CFrame.new(posVec) * rotDegToCFrame(rotVec),
-							size = sizeVec,
-							props = {
-								Color = colorVal,
-								Transparency = transVal,
-							},
-						})
-						idx += 1
-					end
-				end
-			end
-		end
-	end
-	return #items > 0 and items or nil
-end
-
-local function encodeSingleLineV2(payload)
-	local bParts = {}
-	local blockNames = {}
-	for bName in pairs(payload.b or {}) do
-		table.insert(blockNames, bName)
-	end
-	table.sort(blockNames)
-
-	for _, bName in ipairs(blockNames) do
-		local entries = payload.b[bName] or {}
-		local encodedEntries = {}
-		for _, item in ipairs(entries) do
-			local bindPart = type(item.bindId) == "number" and string.format(',"bindId":%d', item.bindId) or ""
-			local relPart = item.rel == true and ',"rel":true' or ""
-			local entryJson = string.format(
-				'{"i":%d,"p":"%s","r":"%s","sz":"%s","cl":"%s","ss":%s,"cc":%s,"a":%s,"tr":%s%s%s}',
-				math.floor(tonumber(item.i) or 1),
-				tostring(item.p or "0,0,0"),
-				tostring(item.r or "0,0,0"),
-				tostring(item.sz or "1,1,1"),
-				tostring(item.cl or "1,1,1"),
-				tostring(item.ss == true),
-				tostring(item.cc == true),
-				tostring(item.a == true),
-				fmtNum(item.tr or 0),
-				bindPart,
-				relPart
-			)
-			table.insert(encodedEntries, entryJson)
-		end
-		table.insert(bParts, HttpService:JSONEncode(bName) .. ":[" .. table.concat(encodedEntries, ",") .. "]")
-	end
-
-	local bindJson = ""
-	if type(payload.Bindings) == "table" and #payload.Bindings > 0 then
-		local okEnc, encodedBinds = pcall(HttpService.JSONEncode, HttpService, payload.Bindings)
-		if okEnc and type(encodedBinds) == "string" then
-			bindJson = ',"Bindings":' .. encodedBinds
-		end
-	end
-
-	return string.format('{"v":%d,"b":{%s}%s}', tonumber(payload.v) or 2, table.concat(bParts, ","), bindJson)
-end
-
-local function collectObjectBindingData(targetObj, part, blockName, entryId, relPos)
-	local bindFields = {}
-	local hasBind = isFunctionBlockName(blockName)
-
-	local function absorbAttributesFrom(inst)
-		if not inst then return end
-		for attrName, attrVal in pairs(inst:GetAttributes()) do
-			if typeof(attrVal) ~= "Instance" and typeof(attrVal) ~= "function" then
-				if string.sub(attrName, 1, 8) == "Binding_" then
-					local cleanKey = string.sub(attrName, 9)
-					if cleanKey ~= "" then
-						bindFields[cleanKey] = attrVal
-						hasBind = true
-					end
-				elseif string.find(string.lower(attrName), "bind", 1, true)
-					or string.find(string.lower(attrName), "key", 1, true)
-					or string.find(string.lower(attrName), "mode", 1, true)
-					or string.find(string.lower(attrName), "thrust", 1, true)
-					or string.find(string.lower(attrName), "channel", 1, true)
-					or string.find(string.lower(attrName), "trigger", 1, true) then
-					bindFields[attrName] = attrVal
-					hasBind = true
-				end
-			end
-		end
-	end
-
-	absorbAttributesFrom(targetObj)
-	if part and part ~= targetObj then
-		absorbAttributesFrom(part)
-	end
-
-	for _, desc in ipairs(targetObj:GetDescendants()) do
-		if desc:IsA("BindableEvent") or desc:IsA("BindableFunction") or desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction")
-			or desc:IsA("VehicleSeat") or desc:IsA("Seat") or desc:IsA("ClickDetector") or desc:IsA("ProximityPrompt")
-			or desc:IsA("Constraint") then
-			hasBind = true
-			bindFields.Component = desc.ClassName
-			absorbAttributesFrom(desc)
-		end
-	end
-
-	if not hasBind then
-		return nil
-	end
-
-	bindFields.BoundToId = entryId
-	return makeFunctionBinding(entryId, blockName, relPos, bindFields)
-end
-
-local function exportPlotToV2(zoneObj)
-	local zonePart = getZonePart(zoneObj)
-	if not zonePart then return nil, 0 end
-
-	local surfaceCF = getPlotSurfaceCFrame(zonePart)
-	local bGroups = {}
-	local bindingsList = {}
-	local seenObjects = {}
-	local nextId = 1
-	local totalCount = 0
-
-	local function collectFromContainer(container, strictZoneCheck)
-		if not container then return end
-		for _, desc in ipairs(container:GetDescendants()) do
-			local targetObj = nil
-			local blockName = nil
-			if desc:IsA("Model") and desc.PrimaryPart and not seenObjects[desc] then
-				if not strictZoneCheck or isPointInZoneXZ(desc.PrimaryPart.Position, zonePart, ZONE_MARGIN_STUDS) then
-					targetObj = desc
-					blockName = desc.Name
-				end
-			elseif desc:IsA("BasePart") and not seenObjects[desc] then
-				local parentModel = desc.Parent
-				if parentModel and parentModel:IsA("Model") and parentModel.PrimaryPart == desc then
-					if not seenObjects[parentModel] and (not strictZoneCheck or isPointInZoneXZ(desc.Position, zonePart, ZONE_MARGIN_STUDS)) then
-						targetObj = parentModel
-						blockName = parentModel.Name
-					end
-				elseif not strictZoneCheck or isPointInZoneXZ(desc.Position, zonePart, ZONE_MARGIN_STUDS) then
-					targetObj = desc
-					blockName = desc.Name
-				end
-			end
-
-			if targetObj and blockName and blockName ~= "" and blockName ~= zoneObj.Name and targetObj ~= zonePart then
-				local part = getTargetPart(targetObj)
-				if part then
-					seenObjects[targetObj] = true
-					for _, child in ipairs(targetObj:GetDescendants()) do
-						if child:IsA("BasePart") then
-							seenObjects[child] = true
-						end
-					end
-					if not bGroups[blockName] then
-						bGroups[blockName] = {}
-					end
-					local thisId = nextId
-					local relCF = surfaceCF:ToObjectSpace(part.CFrame)
-					local relPos = relCF.Position
-					local relRotDeg = cframeToRotDeg(relCF.Rotation)
-
-					local bindRec = collectObjectBindingData(targetObj, part, blockName, thisId, relPos)
-					local bindIdAttr = bindRec and thisId or nil
-
-					table.insert(bGroups[blockName], makeV2Entry(
-						thisId,
-						relPos,
-						relRotDeg,
-						part.Size,
-						Vector3.new(part.Color.R, part.Color.G, part.Color.B),
-						{
-							ss = part.CastShadow,
-							cc = part.CanCollide,
-							a = part.Anchored,
-							tr = part.Transparency,
-						},
-						{ bindId = bindIdAttr, plotRelative = true }
-					))
-					if bindRec then
-						table.insert(bindingsList, bindRec)
-					end
-					nextId += 1
-					totalCount += 1
-				end
-			end
-		end
-	end
-
-	if zoneObj and zoneObj ~= workspace:FindFirstChild("Blocks") then
-		collectFromContainer(zoneObj, false)
-	end
-	local blocksFolder = workspace:FindFirstChild("Blocks")
-	if blocksFolder then
-		collectFromContainer(blocksFolder, true)
-	end
-
-	return { v = 2, b = bGroups, Bindings = bindingsList }, totalCount
-end
-
--- File Discovery & Cached Loading
-local function ensureBuildFolder()
-	if typeof(isfolder) == "function" and typeof(makefolder) == "function" then
-		pcall(function()
-			if not isfolder(buildFolderName) then
-				makefolder(buildFolderName)
-			end
-		end)
+local function clearGhostPreview()
+	for _, child in ipairs(GhostFolder:GetChildren()) do
+		child:Destroy()
 	end
 end
 
-local function getBuildFiles()
-	local list = {}
-	ensureBuildFolder()
-	if typeof(isfolder) == "function" and typeof(listfiles) == "function" then
-		pcall(function()
-			for _, path in ipairs(listfiles(buildFolderName)) do
-				local cleanName = path:match("([^/\\]+)$") or path
-				table.insert(list, cleanName)
-			end
-		end)
-	end
-	local presetNames = {}
-	for name in pairs(builtInBuilds) do
-		table.insert(presetNames, name)
-	end
-	table.sort(presetNames)
-	for _, name in ipairs(presetNames) do
-		table.insert(list, name)
-	end
-	if #list == 0 then
-		table.insert(list, "None")
-	end
-	return list
-end
-
-local function parseRawBuildString(raw)
-	if type(raw) ~= "string" then return nil, nil end
-	local jsonOk, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
-	if jsonOk and type(decoded) == "table" then
-		local norm, binds = normalizeUniversalBuild(decoded)
-		if norm then return norm, binds end
-	end
-
-	local src = raw:match("^%s*return%s+") and raw or ("return " .. raw)
-	local chunk = loadstring and loadstring(src)
-	if chunk then
-		local runOk, result = pcall(chunk)
-		if runOk and type(result) == "table" then
-			local norm, binds = normalizeUniversalBuild(result)
-			if norm then return norm, binds end
-		end
-	end
-
-	local lineItems = parseLineFormatFallback(raw)
-	if lineItems then
-		return lineItems, {}
-	end
-	return nil, nil
-end
-
-local function invalidateBuildCache(fileChoice)
-	if fileChoice then
-		parsedBuildCache[fileChoice] = nil
-	else
-		table.clear(parsedBuildCache)
-	end
-end
-
-local function loadBuildData(fileChoice, forceReload)
-	if not forceReload and parsedBuildCache[fileChoice] then
-		local cached = parsedBuildCache[fileChoice]
-		return cached.entries, cached.bindings
-	end
-
-	local entries, bindings = nil, nil
-	if builtInBuilds[fileChoice] then
-		entries, bindings = normalizeUniversalBuild(builtInBuilds[fileChoice])
-	elseif typeof(readfile) == "function" and fileChoice ~= "None" then
-		local ok, raw = pcall(readfile, buildFolderName .. "/" .. fileChoice)
-		if ok and type(raw) == "string" then
-			entries, bindings = parseRawBuildString(raw)
-		end
-	end
-
-	if entries then
-		parsedBuildCache[fileChoice] = {
-			entries = entries,
-			bindings = bindings or {},
-		}
-	end
-	return entries, bindings
-end
-
--- Dynamic Block List From File (Filtered by Search Query)
-local function getFileBlockList(fileChoice, filterText)
-	local entries = loadBuildData(fileChoice)
-	if not entries or #entries == 0 then
-		return { "No blocks in file" }
-	end
-
-	local counts = {}
-	local names = {}
-	for _, entry in ipairs(entries) do
-		local bName = entry.block
-		if type(bName) == "string" and bName ~= "" then
-			if not counts[bName] then
-				counts[bName] = 0
-				table.insert(names, bName)
-			end
-			counts[bName] += 1
-		end
-	end
-	table.sort(names)
-
-	local q = string.lower((filterText or ""):match("^%s*(.-)%s*$") or "")
-	local options = {}
-	for _, bName in ipairs(names) do
-		if q == "" or string.find(string.lower(bName), q, 1, true) then
-			local needed = counts[bName]
-			local owned = getBlockCount(bName)
-			table.insert(options, string.format("%s — %d req (have %d)", bName, needed, owned))
-		end
-	end
-
-	if #options == 0 then
-		return { "No matching blocks" }
-	end
-	return options
-end
-
--- Low-Lag 3D Axis Draggers + Fast-Transform Preview System
-local function clearDraggers()
-	activeAxisDrag = nil
-	table.clear(draggerHandles)
-	if draggerFolder then
-		draggerFolder:Destroy()
-		draggerFolder = nil
-	end
-end
-
-local function clearPreview()
-	clearDraggers()
-	table.clear(previewEntriesCache)
-	if previewFolder then
-		previewFolder:Destroy()
-		previewFolder = nil
-	end
-end
-
-local function applyPreviewTransformToObject(obj, targetCF, targetSize, entryColor, isInitialCreate, lastCF)
-	if not isInitialCreate and lastCF and lastCF == targetCF then
-		return targetCF
-	end
-
-	local rotCF = targetCF.Rotation
-	local posVec = targetCF.Position
-
-	if obj:IsA("Model") then
-		if isInitialCreate then
-			for _, desc in ipairs(obj:GetDescendants()) do
-				if desc:IsA("BasePart") then
-					desc.Anchored = true
-					desc.CanCollide = false
-					desc.CanQuery = false
-					desc.CastShadow = false
-					desc.Transparency = 0.5
-					if typeof(entryColor) == "Color3" then
-						desc.Color = entryColor
-					end
-				end
-			end
-			local targetPart = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
-			if targetPart then
-				targetPart.Size = targetSize
-			end
-		end
-		if obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true) then
-			obj:PivotTo(CFrame.new(posVec) * rotCF)
-		end
-	elseif obj:IsA("BasePart") then
-		if isInitialCreate then
-			obj.Anchored = true
-			obj.CanCollide = false
-			obj.CanQuery = false
-			obj.CastShadow = false
-			obj.Transparency = 0.5
-			if typeof(entryColor) == "Color3" then
-				obj.Color = entryColor
-			end
-			obj.Size = targetSize
-		end
-		obj.CFrame = CFrame.new(posVec) * rotCF
-	end
-
-	return targetCF
-end
-
-local function updateDraggerTransforms(pivotPos)
-	if draggerHandles.DragX then
-		draggerHandles.DragX.CFrame = CFrame.new(pivotPos + Vector3.new(2.5, 0, 0)) * CFrame.Angles(0, 0, math.rad(90))
-	end
-	if draggerHandles.DragY then
-		draggerHandles.DragY.CFrame = CFrame.new(pivotPos + Vector3.new(0, 2.5, 0))
-	end
-	if draggerHandles.DragZ then
-		draggerHandles.DragZ.CFrame = CFrame.new(pivotPos + Vector3.new(0, 0, 2.5)) * CFrame.Angles(math.rad(90), 0, 0)
-	end
-end
-
-local function ensureManualDraggers(pivotPos, onDragDelta)
-	if draggerFolder and draggerHandles.DragX and draggerHandles.DragY and draggerHandles.DragZ then
-		updateDraggerTransforms(pivotPos)
+local function updateGhostPreview(blocks)
+	clearGhostPreview()
+	if not State.GhostPreview then
 		return
 	end
 
-	clearDraggers()
-	local folder = Instance.new("Folder")
-	folder.Name = "KeliBuildDraggers"
-	folder.Parent = workspace
-	draggerFolder = folder
+	for i, b in ipairs(blocks) do
+		local ghostPart = Instance.new("Part")
+		ghostPart.Name = "GhostBlock_" .. i
+		ghostPart.Anchored = true
+		ghostPart.CanCollide = false
+		ghostPart.CastShadow = false
+		ghostPart.Material = Enum.Material.Neon
+		ghostPart.Color = State.GhostColor
+		ghostPart.Transparency = 0.55
+		ghostPart.Size = Vector3.new(b.size[1], b.size[2], b.size[3])
+		ghostPart.CFrame = State.OriginCFrame * CFrame.new(b.pos[1], b.pos[2], b.pos[3])
+		ghostPart.Parent = GhostFolder
+	end
+end
 
-	local axes = {
-		{ name = "DragX", axis = Vector3.xAxis, color = Color3.fromRGB(255, 42, 58) },
-		{ name = "DragY", axis = Vector3.yAxis, color = Color3.fromRGB(48, 215, 110) },
-		{ name = "DragZ", axis = Vector3.zAxis, color = Color3.fromRGB(56, 145, 255) },
-	}
+local function getActiveBlocks()
+	if State.CustomBuildJson and State.CustomBuildJson:match("%S") then
+		local ok, decoded = pcall(function()
+			return HttpService:JSONDecode(State.CustomBuildJson)
+		end)
+		if ok and type(decoded) == "table" and #decoded > 0 then
+			return decoded, true
+		end
+		return Presets[State.SelectedPreset] or {}, false
+	end
+	return Presets[State.SelectedPreset] or {}, true
+end
 
-	for _, ax in ipairs(axes) do
-		local handle = Instance.new("Part")
-		handle.Name = ax.name
-		handle.Shape = Enum.PartType.Cylinder
-		handle.Material = Enum.Material.Neon
-		handle.Color = ax.color
-		handle.Size = Vector3.new(0.55, 5, 0.55)
-		handle.Anchored = true
-		handle.CanCollide = false
-		handle.CanQuery = true
-		handle.CastShadow = false
-		handle.Parent = folder
-		draggerHandles[ax.name] = handle
-
-		handle.InputBegan:Connect(function(input)
-			if input.UserInputType == Enum.UserInputType.MouseButton1
-				or input.UserInputType == Enum.UserInputType.Touch then
-				activeAxisDrag = {
-					axis = ax.axis,
-					lastScreenPos = input.Position,
-					onDelta = onDragDelta,
-				}
+--// 4. Optional Remote Discovery & Block Placement Hook
+local function findBuildRemote()
+	for _, desc in ipairs(ReplicatedStorage:GetDescendants()) do
+		if desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction") then
+			local lower = string.lower(desc.Name)
+			if string.find(lower, "place") or string.find(lower, "build") or string.find(lower, "block") then
+				return desc
 			end
+		end
+	end
+	return nil
+end
+
+local function placeSingleBlock(blockData, worldCFrame: CFrame, remote: Instance?)
+	if remote and remote:IsA("RemoteEvent") then
+		pcall(function()
+			remote:FireServer(worldCFrame, blockData)
+		end)
+	elseif remote and remote:IsA("RemoteFunction") then
+		pcall(function()
+			remote:InvokeServer(worldCFrame, blockData)
 		end)
 	end
 
-	updateDraggerTransforms(pivotPos)
+	-- Local visual fallback in workspace so preview/build feedback is immediate
+	local part = Instance.new("Part")
+	part.Name = "KeliBuild_Part"
+	part.Anchored = true
+	part.CanCollide = true
+	part.Size = Vector3.new(blockData.size[1], blockData.size[2], blockData.size[3])
+	part.CFrame = worldCFrame
+	part.Color = State.GhostColor
+	part.Material = Enum.Material.SmoothPlastic
+	part.Parent = workspace
 end
 
-local function getDraggerPivotPos()
-	return (currentPlotOriginCF * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
-end
-
-local function updatePreviewTransformsOnly(statusLabel)
-	if not previewEnabled or not previewFolder or #previewEntriesCache == 0 then
-		return false
-	end
-
-	currentPlotOriginCF = getPlotSurfaceCFrame()
-	for idx, rec in ipairs(previewEntriesCache) do
-		if rec.obj and rec.obj.Parent then
-			local anchoredCF = getAnchoredCFrame(rec.item, currentPlotOriginCF, currentBoundsCenter, currentMinY)
-			rec.lastCF = applyPreviewTransformToObject(rec.obj, anchoredCF, rec.item.size, rec.entryColor, false, rec.lastCF)
-		end
-		if idx % 600 == 0 then
-			RunService.Heartbeat:Wait()
-		end
-	end
-
-	ensureManualDraggers(getDraggerPivotPos(), function(deltaStuds)
-		nudgeOffset += deltaStuds
-		updatePreviewTransformsOnly(statusLabel)
-	end)
-
-	if statusLabel then
-		statusLabel.Text = string.format(
-			"Preview (%d) | Offset: %.1f, %.1f, %.1f",
-			#previewEntriesCache, nudgeOffset.X, nudgeOffset.Y, nudgeOffset.Z
-		)
-	end
-	return true
-end
-
-local function refreshPreview(statusLabel, forceRebuildInstances)
-	if not previewEnabled or selectedFile == "None" then
-		clearPreview()
-		return
-	end
-	if not forceRebuildInstances and previewFolder and #previewEntriesCache > 0 then
-		if updatePreviewTransformsOnly(statusLabel) then
-			return
-		end
-	end
-
-	clearPreview()
-	local entries = loadBuildData(selectedFile)
-	if not entries or #entries == 0 then
-		if statusLabel then
-			statusLabel.Text = "Status: Nothing to preview"
-		end
-		return
-	end
-
-	local folder = Instance.new("Folder")
-	folder.Name = "KeliBuildPreview"
-	folder.Parent = workspace
-	previewFolder = folder
-
-	currentPlotOriginCF = getPlotSurfaceCFrame()
-	currentBoundsCenter, currentMinY = computeEntryBounds(entries)
-	local buildingParts = ReplicatedStorage:FindFirstChild("BuildingParts")
-	local templateLookup = {}
-	if buildingParts then
-		for _, child in ipairs(buildingParts:GetChildren()) do
-			templateLookup[child.Name] = child
-		end
-	end
-
-	for i, item in ipairs(entries) do
-		local anchoredCF = getAnchoredCFrame(item, currentPlotOriginCF, currentBoundsCenter, currentMinY)
-		local entryColor = item.props and item.props.Color or nil
-		local templateObj = templateLookup[item.block]
-		local previewObj
-		if templateObj then
-			previewObj = templateObj:Clone()
-			previewObj.Name = "Preview_" .. tostring(item.block)
-			applyPreviewTransformToObject(previewObj, anchoredCF, item.size, entryColor, true, nil)
-		else
-			local part = Instance.new("Part")
-			part.Name = "Preview_" .. tostring(item.block)
-			part.Material = Enum.Material.SmoothPlastic
-			part.Color = entryColor or Color3.fromRGB(255, 52, 68)
-			applyPreviewTransformToObject(part, anchoredCF, item.size, entryColor, true, nil)
-			previewObj = part
-		end
-		previewObj.Parent = folder
-		table.insert(previewEntriesCache, {
-			item = item,
-			obj = previewObj,
-			entryColor = entryColor,
-			lastCF = anchoredCF,
-		})
-
-		if i % 500 == 0 then
-			RunService.Heartbeat:Wait()
-		end
-	end
-
-	ensureManualDraggers(getDraggerPivotPos(), function(deltaStuds)
-		nudgeOffset += deltaStuds
-		updatePreviewTransformsOnly(statusLabel)
-	end)
-
-	if statusLabel then
-		statusLabel.Text = string.format(
-			"Preview (%d) | Offset: %.1f, %.1f, %.1f",
-			#entries, nudgeOffset.X, nudgeOffset.Y, nudgeOffset.Z
-		)
-	end
-end
-
-UserInputService.InputChanged:Connect(function(input)
-	if not activeAxisDrag then return end
-	if input.UserInputType == Enum.UserInputType.MouseMovement
-		or input.UserInputType == Enum.UserInputType.Touch then
-		local now = os.clock()
-		if now - lastDragUpdateClock < (1 / 60) then
-			return
-		end
-		lastDragUpdateClock = now
-
-		local cam = workspace.CurrentCamera or camera
-		if not cam then return end
-
-		local screenDelta = input.Position - activeAxisDrag.lastScreenPos
-		activeAxisDrag.lastScreenPos = input.Position
-
-		local pivotPos = getDraggerPivotPos()
-		local dist = math.max((cam.CFrame.Position - pivotPos).Magnitude, 4)
-		local axisScreenVec3, onScreen = cam:WorldToViewportPoint(pivotPos + activeAxisDrag.axis * 10)
-		local originScreenVec3 = cam:WorldToViewportPoint(pivotPos)
-		local dir2D = Vector2.new(axisScreenVec3.X - originScreenVec3.X, axisScreenVec3.Y - originScreenVec3.Y)
-		local len2D = dir2D.Magnitude
-
-		if onScreen and len2D > 1 then
-			local unit2D = dir2D / len2D
-			local projectedPx = screenDelta.X * unit2D.X + screenDelta.Y * unit2D.Y
-			local worldUnitsPerPx = (10 / len2D) * (dist / math.max((pivotPos - cam.CFrame.Position).Magnitude, 4))
-			local moveVec = activeAxisDrag.axis * (projectedPx * worldUnitsPerPx)
-			if activeAxisDrag.onDelta then
-				activeAxisDrag.onDelta(moveVec)
-			end
-		end
-	end
-end)
-
-UserInputService.InputEnded:Connect(function(input)
-	if activeAxisDrag and (input.UserInputType == Enum.UserInputType.MouseButton1
-		or input.UserInputType == Enum.UserInputType.Touch) then
-		activeAxisDrag = nil
-	end
-end)
-
--- REDLINE-INSPIRED UI ("KeliBuild")
-local playerGui = player:WaitForChild("PlayerGui")
-if playerGui:FindFirstChild("KeliBuildUI") then
-	playerGui.KeliBuildUI:Destroy()
-end
-
-local THEME = {
-	bgWindow = Color3.fromRGB(11, 12, 16),
-	bgSidebar = Color3.fromRGB(14, 15, 20),
-	bgCard = Color3.fromRGB(18, 19, 25),
-	bgCardAlt = Color3.fromRGB(23, 24, 32),
-	bgInput = Color3.fromRGB(20, 21, 28),
-	bgHover = Color3.fromRGB(32, 20, 25),
-	redPrimary = Color3.fromRGB(228, 28, 46),
-	redBright = Color3.fromRGB(255, 56, 74),
-	redDark = Color3.fromRGB(120, 14, 24),
-	redGlow = Color3.fromRGB(255, 32, 48),
-	strokeSubtle = Color3.fromRGB(42, 44, 56),
-	strokeRed = Color3.fromRGB(220, 32, 48),
-	textPrimary = Color3.fromRGB(246, 247, 252),
-	textSecondary = Color3.fromRGB(158, 163, 178),
-	textMuted = Color3.fromRGB(112, 118, 134),
-	greenStatus = Color3.fromRGB(36, 204, 108),
-	blueBadge = Color3.fromRGB(34, 136, 245),
-}
-
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "KeliBuildUI"
-screenGui.ResetOnSpawn = false
-screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-screenGui.Parent = playerGui
-
-local function round(parent, radius)
-	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, radius)
-	c.Parent = parent
-	return c
-end
-
-local function border(parent, color, thickness, transparency)
-	local s = Instance.new("UIStroke")
-	s.Color = color or THEME.strokeSubtle
-	s.Thickness = thickness or 1
-	s.Transparency = transparency or 0
-	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-	s.Parent = parent
-	return s
-end
-
-local function pad(parent, l, r, t, b)
-	local p = Instance.new("UIPadding")
-	p.PaddingLeft = UDim.new(0, l or 8)
-	p.PaddingRight = UDim.new(0, r or 8)
-	p.PaddingTop = UDim.new(0, t or 8)
-	p.PaddingBottom = UDim.new(0, b or 8)
-	p.Parent = parent
-	return p
-end
-
-local function makeSectionCard(parent, titleText, accentIcon, order, height)
-	local card = Instance.new("Frame")
-	card.Size = UDim2.new(1, 0, 0, height or 110)
-	card.BackgroundColor3 = THEME.bgCard
-	card.BorderSizePixel = 0
-	card.LayoutOrder = order or 1
-	card.Parent = parent
-	round(card, 10)
-	border(card, THEME.strokeSubtle, 1, 0.25)
-
-	local hdr = Instance.new("Frame")
-	hdr.Size = UDim2.new(1, -16, 0, 26)
-	hdr.Position = UDim2.new(0, 8, 0, 6)
-	hdr.BackgroundTransparency = 1
-	hdr.Parent = card
-
-	local icon = Instance.new("TextLabel")
-	icon.Size = UDim2.new(0, 18, 1, 0)
-	icon.BackgroundTransparency = 1
-	icon.Font = Enum.Font.GothamBold
-	icon.TextSize = 13
-	icon.TextColor3 = THEME.redBright
-	icon.Text = accentIcon or "▪"
-	icon.Parent = hdr
-
-	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, -22, 1, 0)
-	lbl.Position = UDim2.new(0, 22, 0, 0)
-	lbl.BackgroundTransparency = 1
-	lbl.Font = Enum.Font.GothamBold
-	lbl.TextSize = 12.5
-	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.TextColor3 = THEME.textPrimary
-	lbl.Text = titleText
-	lbl.Parent = hdr
-
-	local body = Instance.new("Frame")
-	body.Size = UDim2.new(1, -16, 1, -36)
-	body.Position = UDim2.new(0, 8, 0, 32)
-	body.BackgroundTransparency = 1
-	body.Parent = card
-
-	return card, body
-end
-
--- Responsive window sizing for mobile & desktop
-local viewSize = camera and camera.ViewportSize or Vector2.new(1280, 720)
-local isCompact = viewSize.X < 620 or viewSize.Y < 500
-local EXPANDED_SIZE = isCompact
-	and UDim2.new(0, math.min(viewSize.X - 16, 370), 0, math.min(viewSize.Y - 24, 410))
-	or UDim2.new(0, 640, 0, 415)
-local COLLAPSED_SIZE = UDim2.new(0, EXPANDED_SIZE.X.Offset, 0, 46)
-
-local outerGlow = Instance.new("Frame")
-outerGlow.Name = "KeliBuildGlow"
-outerGlow.Size = UDim2.new(0, EXPANDED_SIZE.X.Offset + 6, 0, EXPANDED_SIZE.Y.Offset + 6)
-outerGlow.Position = UDim2.new(0.5, -(EXPANDED_SIZE.X.Offset + 6) * 0.5, 0.5, -(EXPANDED_SIZE.Y.Offset + 6) * 0.5)
-outerGlow.BackgroundColor3 = THEME.redGlow
-outerGlow.BackgroundTransparency = 0.78
-outerGlow.BorderSizePixel = 0
-outerGlow.Active = false
-outerGlow.Parent = screenGui
-round(outerGlow, 16)
-
-local mainFrame = Instance.new("Frame")
-mainFrame.Name = "MainFrame"
-mainFrame.Size = EXPANDED_SIZE
-mainFrame.Position = UDim2.new(0.5, -EXPANDED_SIZE.X.Offset * 0.5, 0.5, -EXPANDED_SIZE.Y.Offset * 0.5)
-mainFrame.BackgroundColor3 = THEME.bgWindow
-mainFrame.BorderSizePixel = 0
-mainFrame.Active = true
-mainFrame.ClipsDescendants = true
-mainFrame.Parent = screenGui
-round(mainFrame, 14)
-border(mainFrame, THEME.strokeRed, 1.5, 0.05)
-
-local function syncGlowToWindow()
-	local w = mainFrame.Size.X.Offset
-	local h = mainFrame.Size.Y.Offset
-	outerGlow.Size = UDim2.new(0, w + 6, 0, h + 6)
-	outerGlow.Position = UDim2.new(
-		mainFrame.Position.X.Scale, mainFrame.Position.X.Offset - 3,
-		mainFrame.Position.Y.Scale, mainFrame.Position.Y.Offset - 3
-	)
-end
-
--- Top Header (Crown + KELIBUILD + Speed Lines + Search + Minimize/Close)
-local topBar = Instance.new("Frame")
-topBar.Name = "TopBar"
-topBar.Size = UDim2.new(1, 0, 0, 50)
-topBar.BackgroundColor3 = THEME.bgSidebar
-topBar.BorderSizePixel = 0
-topBar.Active = true
-topBar.Parent = mainFrame
-
-local topDivider = Instance.new("Frame")
-topDivider.Size = UDim2.new(1, 0, 0, 1)
-topDivider.Position = UDim2.new(0, 0, 1, -1)
-topDivider.BackgroundColor3 = THEME.strokeSubtle
-topDivider.BorderSizePixel = 0
-topDivider.Parent = topBar
-
--- Redline diagonal accent stripes in header
-for i, offsetX in ipairs({ 135, 147, 159 }) do
-	local stripe = Instance.new("Frame")
-	stripe.Size = UDim2.new(0, 5, 1.3, 0)
-	stripe.Position = UDim2.new(0, offsetX, 0, -6)
-	stripe.Rotation = 22
-	stripe.BackgroundColor3 = i == 2 and THEME.redBright or THEME.redPrimary
-	stripe.BackgroundTransparency = i == 2 and 0.25 or 0.55
-	stripe.BorderSizePixel = 0
-	stripe.Parent = topBar
-end
-
-local logoBadge = Instance.new("TextLabel")
-logoBadge.Size = UDim2.new(0, 34, 0, 34)
-logoBadge.Position = UDim2.new(0, 12, 0.5, -17)
-logoBadge.BackgroundTransparency = 1
-logoBadge.Font = Enum.Font.GothamBlack
-logoBadge.TextSize = 20
-logoBadge.TextColor3 = THEME.redBright
-logoBadge.Text = "♔"
-logoBadge.Parent = topBar
-
-local brandTitle = Instance.new("TextLabel")
-brandTitle.Size = UDim2.new(0, 130, 0, 22)
-brandTitle.Position = UDim2.new(0, 48, 0, 7)
-brandTitle.BackgroundTransparency = 1
-brandTitle.Font = Enum.Font.GothamBlack
-brandTitle.TextSize = 17
-brandTitle.TextXAlignment = Enum.TextXAlignment.Left
-brandTitle.TextColor3 = THEME.textPrimary
-brandTitle.Text = "KELIBUILD"
-brandTitle.Parent = topBar
-
-local brandSub = Instance.new("TextLabel")
-brandSub.Size = UDim2.new(0, 140, 0, 14)
-brandSub.Position = UDim2.new(0, 49, 0, 27)
-brandSub.BackgroundTransparency = 1
-brandSub.Font = Enum.Font.GothamMedium
-brandSub.TextSize = 9
-brandSub.TextXAlignment = Enum.TextXAlignment.Left
-brandSub.TextColor3 = THEME.textMuted
-brandSub.Text = "AUTO BUILDER ENGINE"
-brandSub.Parent = topBar
-
-local searchWidth = isCompact and 92 or 165
-local searchBoxHolder = Instance.new("Frame")
-searchBoxHolder.Size = UDim2.new(0, searchWidth, 0, 28)
-searchBoxHolder.Position = UDim2.new(1, -(searchWidth + 76), 0.5, -14)
-searchBoxHolder.BackgroundColor3 = THEME.bgInput
-searchBoxHolder.BorderSizePixel = 0
-searchBoxHolder.Parent = topBar
-round(searchBoxHolder, 14)
-border(searchBoxHolder, THEME.strokeSubtle, 1, 0.2)
-
-local searchIcon = Instance.new("TextLabel")
-searchIcon.Size = UDim2.new(0, 22, 1, 0)
-searchIcon.BackgroundTransparency = 1
-searchIcon.Font = Enum.Font.GothamBold
-searchIcon.TextSize = 11
-searchIcon.TextColor3 = THEME.textMuted
-searchIcon.Text = "🔍"
-searchIcon.Parent = searchBoxHolder
-
-local searchInput = Instance.new("TextBox")
-searchInput.Name = "SearchBox"
-searchInput.Size = UDim2.new(1, -26, 1, 0)
-searchInput.Position = UDim2.new(0, 24, 0, 0)
-searchInput.BackgroundTransparency = 1
-searchInput.Font = Enum.Font.Gotham
-searchInput.TextSize = 11
-searchInput.TextXAlignment = Enum.TextXAlignment.Left
-searchInput.TextColor3 = THEME.textPrimary
-searchInput.PlaceholderText = "Search..."
-searchInput.PlaceholderColor3 = THEME.textMuted
-searchInput.Text = ""
-searchInput.ClearTextOnFocus = false
-searchInput.Parent = searchBoxHolder
-
-local minimizeBtn = Instance.new("TextButton")
-minimizeBtn.Name = "MinimizeBtn"
-minimizeBtn.Size = UDim2.new(0, 28, 0, 28)
-minimizeBtn.Position = UDim2.new(1, -66, 0.5, -14)
-minimizeBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-minimizeBtn.BackgroundTransparency = 1
-minimizeBtn.Font = Enum.Font.GothamBold
-minimizeBtn.TextSize = 15
-minimizeBtn.TextColor3 = THEME.textSecondary
-minimizeBtn.Text = "–"
-minimizeBtn.Parent = topBar
-
-local closeBtn = Instance.new("TextButton")
-closeBtn.Name = "CloseBtn"
-closeBtn.Size = UDim2.new(0, 28, 0, 28)
-closeBtn.Position = UDim2.new(1, -34, 0.5, -14)
-closeBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
-closeBtn.BackgroundTransparency = 1
-closeBtn.Font = Enum.Font.GothamBold
-closeBtn.TextSize = 14
-closeBtn.TextColor3 = THEME.textSecondary
-closeBtn.Text = "✕"
-closeBtn.Parent = topBar
-
--- Dragging support
+--// 5. Draggable Ghost Origin Helper
 do
-	local dragging = false
-	local dragStart, startPos
-	local function isPointer(input)
-		return input.UserInputType == Enum.UserInputType.Touch
-			or input.UserInputType == Enum.UserInputType.MouseButton1
+	local draggingGhost = false
+	local dragPlaneY = nil
+
+	local function raycastToOriginPlane()
+		local cam = workspace.CurrentCamera
+		if not cam then return nil end
+		local mousePos = UserInputService:GetMouseLocation()
+		local ray = cam:ViewportPointToRay(mousePos.X, mousePos.Y)
+		local targetY = dragPlaneY or State.OriginCFrame.Position.Y
+		local denom = ray.Direction.Y
+		if math.abs(denom) < 1e-4 then return nil end
+		local t = (targetY - ray.Origin.Y) / denom
+		if t < 0 then return nil end
+		return ray.Origin + (ray.Direction * t)
 	end
 
-	topBar.InputBegan:Connect(function(input)
-		if isPointer(input) then
-			dragging = true
-			dragStart = input.Position
-			startPos = mainFrame.Position
-		end
-	end)
-
-	UserInputService.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.Touch
-			or input.UserInputType == Enum.UserInputType.MouseMovement) then
-			local delta = input.Position - dragStart
-			mainFrame.Position = UDim2.new(
-				startPos.X.Scale, startPos.X.Offset + delta.X,
-				startPos.Y.Scale, startPos.Y.Offset + delta.Y
-			)
-			syncGlowToWindow()
-		end
-	end)
-
-	UserInputService.InputEnded:Connect(function(input)
-		if isPointer(input) then
-			dragging = false
-		end
-	end)
-end
-
--- Body Container (Left Sidebar + Right Main Content)
-local bodyFrame = Instance.new("Frame")
-bodyFrame.Name = "BodyFrame"
-bodyFrame.Size = UDim2.new(1, 0, 1, -50)
-bodyFrame.Position = UDim2.new(0, 0, 0, 50)
-bodyFrame.BackgroundTransparency = 1
-bodyFrame.Parent = mainFrame
-
-local sidebarWidth = isCompact and 104 or 154
-local sidebar = Instance.new("Frame")
-sidebar.Name = "Sidebar"
-sidebar.Size = UDim2.new(0, sidebarWidth, 1, 0)
-sidebar.BackgroundColor3 = THEME.bgSidebar
-sidebar.BorderSizePixel = 0
-sidebar.Parent = bodyFrame
-
-local sidebarDivider = Instance.new("Frame")
-sidebarDivider.Size = UDim2.new(0, 1, 1, 0)
-sidebarDivider.Position = UDim2.new(1, -1, 0, 0)
-sidebarDivider.BackgroundColor3 = THEME.strokeSubtle
-sidebarDivider.BorderSizePixel = 0
-sidebarDivider.Parent = sidebar
-
-local navList = Instance.new("Frame")
-navList.Size = UDim2.new(1, -12, 1, -92)
-navList.Position = UDim2.new(0, 6, 0, 10)
-navList.BackgroundTransparency = 1
-navList.Parent = sidebar
-
-local navLayout = Instance.new("UIListLayout")
-navLayout.Padding = UDim.new(0, 5)
-navLayout.SortOrder = Enum.SortOrder.LayoutOrder
-navLayout.Parent = navList
-
--- Bottom Version Card in Sidebar (matching reference v1.0.0 block)
-local versionCard = Instance.new("Frame")
-versionCard.Size = UDim2.new(1, -14, 0, 74)
-versionCard.Position = UDim2.new(0, 7, 1, -82)
-versionCard.BackgroundColor3 = THEME.bgCard
-versionCard.BorderSizePixel = 0
-versionCard.Parent = sidebar
-round(versionCard, 8)
-border(versionCard, THEME.strokeRed, 1, 0.35)
-
-local vTag = Instance.new("TextLabel")
-vTag.Size = UDim2.new(1, -10, 0, 16)
-vTag.Position = UDim2.new(0, 6, 0, 5)
-vTag.BackgroundTransparency = 1
-vTag.Font = Enum.Font.GothamBold
-vTag.TextSize = 11
-vTag.TextXAlignment = Enum.TextXAlignment.Left
-vTag.TextColor3 = THEME.redBright
-vTag.Text = "v1.0.0"
-vTag.Parent = versionCard
-
-local vDesc = Instance.new("TextLabel")
-vDesc.Size = UDim2.new(1, -10, 0, 44)
-vDesc.Position = UDim2.new(0, 6, 0, 22)
-vDesc.BackgroundTransparency = 1
-vDesc.Font = Enum.Font.Gotham
-vDesc.TextSize = 9.5
-vDesc.TextWrapped = true
-vDesc.TextXAlignment = Enum.TextXAlignment.Left
-vDesc.TextYAlignment = Enum.TextYAlignment.Top
-vDesc.TextColor3 = THEME.textSecondary
-vDesc.Text = "KeliBuild UI\nBound Blocks & Plots"
-vDesc.Parent = versionCard
-
--- Right Content Area
-local rightArea = Instance.new("Frame")
-rightArea.Size = UDim2.new(1, -sidebarWidth, 1, 0)
-rightArea.Position = UDim2.new(0, sidebarWidth, 0, 0)
-rightArea.BackgroundTransparency = 1
-rightArea.Parent = bodyFrame
-
-local contentScroll = Instance.new("ScrollingFrame")
-contentScroll.Name = "ContentScroll"
-contentScroll.Size = UDim2.new(1, -16, 1, -40)
-contentScroll.Position = UDim2.new(0, 8, 0, 8)
-contentScroll.BackgroundTransparency = 1
-contentScroll.BorderSizePixel = 0
-contentScroll.ScrollBarThickness = 3
-contentScroll.ScrollBarImageColor3 = THEME.redPrimary
-contentScroll.ScrollingDirection = Enum.ScrollingDirection.Y
-contentScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-contentScroll.Parent = rightArea
-
--- Bottom Status & Progress Bar Strip
-local footerBar = Instance.new("Frame")
-footerBar.Size = UDim2.new(1, -16, 0, 28)
-footerBar.Position = UDim2.new(0, 8, 1, -32)
-footerBar.BackgroundColor3 = THEME.bgCard
-footerBar.BorderSizePixel = 0
-footerBar.Parent = rightArea
-round(footerBar, 7)
-border(footerBar, THEME.strokeSubtle, 1, 0.3)
-
-local footerFill = Instance.new("Frame")
-footerFill.Size = UDim2.new(0, 0, 1, 0)
-footerFill.BackgroundColor3 = THEME.redPrimary
-footerFill.BackgroundTransparency = 0.72
-footerFill.BorderSizePixel = 0
-footerFill.Parent = footerBar
-round(footerFill, 7)
-
-local statusLabel = Instance.new("TextLabel")
-statusLabel.Name = "StatusLabel"
-statusLabel.Size = UDim2.new(1, -14, 1, 0)
-statusLabel.Position = UDim2.new(0, 8, 0, 0)
-statusLabel.BackgroundTransparency = 1
-statusLabel.Font = Enum.Font.GothamMedium
-statusLabel.TextSize = 10.5
-statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-statusLabel.TextXAlignment = Enum.TextXAlignment.Left
-statusLabel.TextColor3 = THEME.textPrimary
-statusLabel.Text = "Status: Ready • KeliBuild v1.0.0"
-statusLabel.Parent = footerBar
-
-setProgressBar = function(ratio)
-	local clamped = math.clamp(tonumber(ratio) or 0, 0, 1)
-	progressRatio = clamped
-	footerFill.Size = UDim2.new(clamped, 0, 1, 0)
-end
-
--- Minimize & Close handlers
-local minimized = false
-minimizeBtn.MouseButton1Click:Connect(function()
-	minimized = not minimized
-	bodyFrame.Visible = not minimized
-	minimizeBtn.Text = minimized and "+" or "–"
-	mainFrame.Size = minimized and COLLAPSED_SIZE or EXPANDED_SIZE
-	syncGlowToWindow()
-end)
-
-closeBtn.MouseButton1Click:Connect(function()
-	autoBuildRunning = false
-	previewEnabled = false
-	clearPreview()
-	outerGlow:Destroy()
-	screenGui:Destroy()
-end)
-
--- Navigation Pages: Build, Preview, Export, Settings
-local pageNames = { "Build", "Preview", "Export", "Settings" }
-local pageIcons = {
-	Build = "🏠",
-	Preview = "📦",
-	Export = "💾",
-	Settings = "⚙",
-}
-
-local pages = {}
-local pageLayouts = {}
-local navButtons = {}
-local navStrokes = {}
-
-for idx, name in ipairs(pageNames) do
-	local pg = Instance.new("Frame")
-	pg.Name = name .. "Page"
-	pg.Size = UDim2.new(1, -4, 0, 0)
-	pg.BackgroundTransparency = 1
-	pg.Visible = (idx == 1)
-	pg.Parent = contentScroll
-
-	local lay = Instance.new("UIListLayout")
-	lay.Padding = UDim.new(0, 8)
-	lay.SortOrder = Enum.SortOrder.LayoutOrder
-	lay.Parent = pg
-
-	pages[name] = pg
-	pageLayouts[name] = lay
-
-	local btn = Instance.new("TextButton")
-	btn.Name = "Nav_" .. name
-	btn.Size = UDim2.new(1, 0, 0, 34)
-	btn.LayoutOrder = idx
-	btn.BackgroundColor3 = idx == 1 and THEME.redDark or THEME.bgSidebar
-	btn.BackgroundTransparency = idx == 1 and 0.25 or 1
-	btn.Font = Enum.Font.GothamBold
-	btn.TextSize = 12
-	btn.TextXAlignment = Enum.TextXAlignment.Left
-	btn.TextColor3 = idx == 1 and THEME.textPrimary or THEME.textSecondary
-	btn.Text = "  " .. (pageIcons[name] or "") .. "  " .. name
-	btn.Parent = navList
-	round(btn, 8)
-
-	local st = border(btn, THEME.redPrimary, 1, idx == 1 and 0.2 or 1)
-	navButtons[name] = btn
-	navStrokes[name] = st
-end
-
-local activeTabName = "Build"
-local function selectTab(tabName)
-	activeTabName = tabName
-	for name, pg in pairs(pages) do
-		pg.Visible = (name == tabName)
-	end
-	for name, btn in pairs(navButtons) do
-		local active = (name == tabName)
-		btn.BackgroundColor3 = active and THEME.redDark or THEME.bgSidebar
-		btn.BackgroundTransparency = active and 0.25 or 1
-		btn.TextColor3 = active and THEME.textPrimary or THEME.textSecondary
-		navStrokes[name].Transparency = active and 0.2 or 1
-	end
-	local pg = pages[tabName]
-	local lay = pageLayouts[tabName]
-	if pg and lay then
-		local h = lay.AbsoluteContentSize.Y + 10
-		pg.Size = UDim2.new(1, -4, 0, h)
-		contentScroll.CanvasSize = UDim2.new(0, 0, 0, h + 6)
-	end
-end
-
-for _, name in ipairs(pageNames) do
-	navButtons[name].MouseButton1Click:Connect(function()
-		selectTab(name)
-	end)
-end
-
--- Dropdown Component (Redline dark list with crimson highlight)
-local function makeDropdown(parent, labelText, options, initialValue, onSelect, order)
-	local holder = Instance.new("Frame")
-	holder.Size = UDim2.new(1, 0, 0, 52)
-	holder.BackgroundTransparency = 1
-	holder.LayoutOrder = order or 1
-	holder.ZIndex = 20 - (order or 1)
-	holder.Parent = parent
-
-	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, 0, 0, 15)
-	lbl.BackgroundTransparency = 1
-	lbl.Font = Enum.Font.GothamMedium
-	lbl.TextSize = 10.5
-	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.TextColor3 = THEME.textSecondary
-	lbl.Text = labelText
-	lbl.Parent = holder
-
-	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, 0, 0, 32)
-	btn.Position = UDim2.new(0, 0, 0, 17)
-	btn.BackgroundColor3 = THEME.bgInput
-	btn.Font = Enum.Font.GothamSemibold
-	btn.TextSize = 11
-	btn.TextColor3 = THEME.textPrimary
-	btn.TextTruncate = Enum.TextTruncate.AtEnd
-	btn.Text = "  " .. tostring(initialValue) .. "      ▾"
-	btn.TextXAlignment = Enum.TextXAlignment.Left
-	btn.Parent = holder
-	round(btn, 7)
-	border(btn, THEME.strokeSubtle, 1, 0.2)
-
-	local menu = Instance.new("ScrollingFrame")
-	menu.Size = UDim2.new(1, 0, 0, 114)
-	menu.Position = UDim2.new(0, 0, 0, 51)
-	menu.BackgroundColor3 = THEME.bgCardAlt
-	menu.BorderSizePixel = 0
-	menu.ScrollBarThickness = 3
-	menu.ScrollBarImageColor3 = THEME.redPrimary
-	menu.Visible = false
-	menu.ZIndex = 45
-	menu.Parent = holder
-	round(menu, 7)
-	border(menu, THEME.strokeRed, 1, 0.25)
-
-	local menuLayout = Instance.new("UIListLayout")
-	menuLayout.SortOrder = Enum.SortOrder.LayoutOrder
-	menuLayout.Parent = menu
-
-	local function rebuildOptions(newOpts, newSelected)
-		for _, child in ipairs(menu:GetChildren()) do
-			if child:IsA("TextButton") then
-				child:Destroy()
+	table.insert(Connections, UserInputService.InputBegan:Connect(function(input, gp)
+		if gp or not State.GhostDraggable or not State.GhostPreview then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			local hit = raycastToOriginPlane()
+			if hit and (hit - State.OriginCFrame.Position).Magnitude <= 24 then
+				draggingGhost = true
+				dragPlaneY = State.OriginCFrame.Position.Y
 			end
 		end
-		for idx, opt in ipairs(newOpts) do
-			local itemBtn = Instance.new("TextButton")
-			itemBtn.Size = UDim2.new(1, 0, 0, 28)
-			itemBtn.BackgroundColor3 = idx == 1 and THEME.redPrimary or THEME.bgCardAlt
-			itemBtn.BackgroundTransparency = idx == 1 and 0.1 or 0.35
-			itemBtn.Font = idx == 1 and Enum.Font.GothamBold or Enum.Font.Gotham
-			itemBtn.TextSize = 10.5
-			itemBtn.TextColor3 = THEME.textPrimary
-			itemBtn.TextTruncate = Enum.TextTruncate.AtEnd
-			itemBtn.TextXAlignment = Enum.TextXAlignment.Left
-			itemBtn.Text = "  " .. tostring(opt)
-			itemBtn.LayoutOrder = idx
-			itemBtn.ZIndex = 46
-			itemBtn.Parent = menu
+	end))
 
-			itemBtn.MouseButton1Click:Connect(function()
-				btn.Text = "  " .. tostring(opt) .. "      ▾"
-				menu.Visible = false
-				if onSelect then
-					onSelect(opt)
-				end
-			end)
+	table.insert(Connections, RunService.RenderStepped:Connect(function()
+		if draggingGhost and State.GhostDraggable then
+			local hit = raycastToOriginPlane()
+			if hit then
+				local snappedX = math.floor((hit.X / State.GridCellSize) + 0.5) * State.GridCellSize
+				local snappedZ = math.floor((hit.Z / State.GridCellSize) + 0.5) * State.GridCellSize
+				State.OriginCFrame = CFrame.new(snappedX, State.OriginCFrame.Position.Y, snappedZ)
+				local blocks = getActiveBlocks()
+				updateGhostPreview(blocks)
+				rebuildSpatialGrid(blocks)
+			end
 		end
-		menu.CanvasSize = UDim2.new(0, 0, 0, #newOpts * 28)
-		if newSelected ~= nil then
-			btn.Text = "  " .. tostring(newSelected) .. "      ▾"
+	end))
+
+	table.insert(Connections, UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			draggingGhost = false
+			dragPlaneY = nil
+		end
+	end))
+end
+
+--// 6. Initialize KeliBuild UI
+UI.new({
+	title = "KeliBuild",
+	sizeX = 780,
+	sizeY = 560,
+	tabSizeX = 190,
+})
+
+UI:createLabel({ text = "KeliBuild" })
+
+local BuildTab = UI:createTab({ text = "Build", icon = "124718082122263" })
+local PreviewTab = UI:createTab({ text = "Preview & Grid", icon = "124718082122263" })
+local ExportTab = UI:createTab({ text = "Presets & JSON", icon = "124718082122263" })
+
+--// Build SubTabs & Sections
+local AutoBuildSub = BuildTab:createSubTab({ text = "Auto Build" })
+local BuildLeft = AutoBuildSub:createSection({ position = "Left", text = "Execution & Pacing" })
+local BuildRight = AutoBuildSub:createSection({ position = "Right", text = "Live Telemetry" })
+
+local statusLabel = BuildRight:createTextLabel({ text = "Status: Ready", fontSize = 15 })
+local progressLabel = BuildRight:createTextLabel({ text = "Blocks: 0 / 0 | Batch: 0", fontSize = 14 })
+local gridInfoLabel = BuildRight:createTextLabel({ text = "Spatial Cells: 0 (Cell: 4 studs)", fontSize = 14 })
+
+local function refreshStatus()
+	local stateText = State.Building and "Building..." or (State.AutoBuild and "Armed (Auto)" or "Idle")
+	statusLabel.UpdateLabel("Status: " .. stateText)
+	progressLabel.UpdateLabel(string.format("Blocks: %d / %d | Batch: %d", State.PlacedBlocks, State.TotalBlocks, State.CurrentBatch))
+	local count = 0
+	for _ in pairs(SpatialGrid) do count += 1 end
+	gridInfoLabel.UpdateLabel(string.format("Spatial Cells: %d (Cell: %d studs)", count, State.GridCellSize))
+end
+
+local function runBuildSequence()
+	if State.Building then
+		UI:notify({ title = "KeliBuild", text = "A build is already in progress.", duration = 2.5 })
+		return
+	end
+
+	local blocks, valid = getActiveBlocks()
+	if not valid or #blocks == 0 then
+		UI:notify({ title = "KeliBuild", text = "No valid build blocks found.", duration = 3 })
+		return
+	end
+
+	State.Building = true
+	State.CancelRequested = false
+	State.TotalBlocks = #blocks
+	State.PlacedBlocks = 0
+	State.CurrentBatch = 0
+	rebuildSpatialGrid(blocks)
+	refreshStatus()
+
+	local remote = findBuildRemote()
+	local batchSize = math.max(1, math.floor(State.BatchSize))
+	local totalBatches = math.ceil(#blocks / batchSize)
+
+	for batchIdx = 1, totalBatches do
+		if State.CancelRequested or (not State.AutoBuild and batchIdx > 1 and not State.Building) then
+			break
+		end
+
+		State.CurrentBatch = batchIdx
+		local startIdx = ((batchIdx - 1) * batchSize) + 1
+		local endIdx = math.min(batchIdx * batchSize, #blocks)
+
+		for i = startIdx, endIdx do
+			if State.CancelRequested then
+				break
+			end
+			local b = blocks[i]
+			local worldCf = State.OriginCFrame * CFrame.new(b.pos[1], b.pos[2], b.pos[3])
+			placeSingleBlock(b, worldCf, remote)
+			State.PlacedBlocks += 1
+			if State.PlacementCooldown > 0 then
+				task.wait(State.PlacementCooldown)
+			end
+		end
+
+		refreshStatus()
+		if batchIdx < totalBatches and State.BatchDelay > 0 then
+			task.wait(State.BatchDelay)
 		end
 	end
 
-	rebuildOptions(options, initialValue)
-	btn.MouseButton1Click:Connect(function()
-		menu.Visible = not menu.Visible
-	end)
-
-	return {
-		setValue = function(val)
-			btn.Text = "  " .. tostring(val) .. "      ▾"
-		end,
-		refresh = rebuildOptions,
-	}
+	State.Building = false
+	refreshStatus()
+	UI:notify({
+		title = "KeliBuild",
+		text = State.CancelRequested and "Build cancelled." or string.format("Finished %d/%d blocks.", State.PlacedBlocks, State.TotalBlocks),
+		duration = 3,
+	})
 end
 
--- =========================================================================
--- 1) BUILD PAGE
--- =========================================================================
-local _, buildCardBody = makeSectionCard(pages.Build, "Build Control", "⚡", 1, 148)
+BuildLeft:createDropdown({
+	text = "Preset Structure",
+	list = { "3x3 Foundation", "5x5 Arena Floor", "Watchtower Frame" },
+	default = { State.SelectedPreset },
+	callback = function(val)
+		State.SelectedPreset = tostring(val)
+		local blocks = getActiveBlocks()
+		rebuildSpatialGrid(blocks)
+		updateGhostPreview(blocks)
+		refreshStatus()
+	end,
+})
 
-local fileList = getBuildFiles()
-selectedFile = fileList[1] or "None"
-local initialBlockOpts = getFileBlockList(selectedFile, searchQuery)
-selectedBlockEntry = initialBlockOpts[1] or "No blocks in file"
-
-local blockListDropdown = makeDropdown(buildCardBody, "Required Blocks", initialBlockOpts, selectedBlockEntry, function(choice)
-	selectedBlockEntry = choice
-end, 2)
-
-local function syncBlockListFromFile(forceRebuildPreview)
-	local opts = getFileBlockList(selectedFile, searchQuery)
-	selectedBlockEntry = opts[1] or "No blocks in file"
-	blockListDropdown.refresh(opts, selectedBlockEntry)
-	refreshPreview(statusLabel, forceRebuildPreview == true)
-end
-
-local fileDropdown = makeDropdown(buildCardBody, "Build File / Preset", fileList, selectedFile, function(choice)
-	selectedFile = choice
-	syncBlockListFromFile(true)
-end, 1)
-
-searchInput:GetPropertyChangedSignal("Text"):Connect(function()
-	searchQuery = searchInput.Text
-	local opts = getFileBlockList(selectedFile, searchQuery)
-	selectedBlockEntry = opts[1] or "No blocks in file"
-	blockListDropdown.refresh(opts, selectedBlockEntry)
-end)
-
-local _, actionCardBody = makeSectionCard(pages.Build, "Execution & Progress", "📊", 2, 118)
-
-local actionRow = Instance.new("Frame")
-actionRow.Size = UDim2.new(1, 0, 0, 34)
-actionRow.BackgroundTransparency = 1
-actionRow.Parent = actionCardBody
-
-local toggleBtn = Instance.new("TextButton")
-toggleBtn.Name = "StartStopAutoBuild"
-toggleBtn.Size = UDim2.new(0.68, -4, 1, 0)
-toggleBtn.BackgroundColor3 = THEME.redPrimary
-toggleBtn.Font = Enum.Font.GothamBold
-toggleBtn.TextSize = 12
-toggleBtn.TextColor3 = THEME.textPrimary
-toggleBtn.Text = "Start Build"
-toggleBtn.Parent = actionRow
-round(toggleBtn, 7)
-
-local quickPreviewBtn = Instance.new("TextButton")
-quickPreviewBtn.Size = UDim2.new(0.32, -4, 1, 0)
-quickPreviewBtn.Position = UDim2.new(0.68, 4, 0, 0)
-quickPreviewBtn.BackgroundColor3 = THEME.bgInput
-quickPreviewBtn.Font = Enum.Font.GothamBold
-quickPreviewBtn.TextSize = 11
-quickPreviewBtn.TextColor3 = THEME.textPrimary
-quickPreviewBtn.Text = "Preview"
-quickPreviewBtn.Parent = actionRow
-round(quickPreviewBtn, 7)
-border(quickPreviewBtn, THEME.strokeRed, 1, 0.35)
-
-local progHeader = Instance.new("Frame")
-progHeader.Size = UDim2.new(1, 0, 0, 18)
-progHeader.Position = UDim2.new(0, 0, 0, 42)
-progHeader.BackgroundTransparency = 1
-progHeader.Parent = actionCardBody
-
-local progTitle = Instance.new("TextLabel")
-progTitle.Size = UDim2.new(0.6, 0, 1, 0)
-progTitle.BackgroundTransparency = 1
-progTitle.Font = Enum.Font.GothamMedium
-progTitle.TextSize = 10.5
-progTitle.TextXAlignment = Enum.TextXAlignment.Left
-progTitle.TextColor3 = THEME.textSecondary
-progTitle.Text = "Build Progress"
-progTitle.Parent = progHeader
-
-local progPctLabel = Instance.new("TextLabel")
-progPctLabel.Size = UDim2.new(0.4, 0, 1, 0)
-progPctLabel.Position = UDim2.new(0.6, 0, 0, 0)
-progPctLabel.BackgroundTransparency = 1
-progPctLabel.Font = Enum.Font.GothamBold
-progPctLabel.TextSize = 10.5
-progPctLabel.TextXAlignment = Enum.TextXAlignment.Right
-progPctLabel.TextColor3 = THEME.textPrimary
-progPctLabel.Text = "0%"
-progPctLabel.Parent = progHeader
-
-local progTrack = Instance.new("Frame")
-progTrack.Size = UDim2.new(1, 0, 0, 12)
-progTrack.Position = UDim2.new(0, 0, 0, 62)
-progTrack.BackgroundColor3 = THEME.bgInput
-progTrack.BorderSizePixel = 0
-progTrack.Parent = actionCardBody
-round(progTrack, 6)
-border(progTrack, THEME.strokeSubtle, 1, 0.3)
-
-local progFill = Instance.new("Frame")
-progFill.Size = UDim2.new(0, 0, 1, 0)
-progFill.BackgroundColor3 = THEME.redBright
-progFill.BorderSizePixel = 0
-progFill.Parent = progTrack
-round(progFill, 6)
-
--- Badges & Status Strip (matching reference Badges & Status card)
-local badgeRow = Instance.new("Frame")
-badgeRow.Size = UDim2.new(1, 0, 0, 22)
-badgeRow.Position = UDim2.new(0, 0, 1, -22)
-badgeRow.BackgroundTransparency = 1
-badgeRow.Parent = actionCardBody
-
-local function makePill(parent, text, dotColor, bgCol, xScale, wScale)
-	local pill = Instance.new("Frame")
-	pill.Size = UDim2.new(wScale, -3, 1, 0)
-	pill.Position = UDim2.new(xScale, 0, 0, 0)
-	pill.BackgroundColor3 = bgCol or THEME.bgInput
-	pill.BorderSizePixel = 0
-	pill.Parent = parent
-	round(pill, 11)
-	border(pill, dotColor, 1, 0.35)
-
-	local dot = Instance.new("Frame")
-	dot.Size = UDim2.new(0, 7, 0, 7)
-	dot.Position = UDim2.new(0, 7, 0.5, -3.5)
-	dot.BackgroundColor3 = dotColor
-	dot.BorderSizePixel = 0
-	dot.Parent = pill
-	round(dot, 4)
-
-	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, -20, 1, 0)
-	lbl.Position = UDim2.new(0, 18, 0, 0)
-	lbl.BackgroundTransparency = 1
-	lbl.Font = Enum.Font.GothamBold
-	lbl.TextSize = 9.5
-	lbl.TextTruncate = Enum.TextTruncate.AtEnd
-	lbl.TextColor3 = THEME.textPrimary
-	lbl.Text = text
-	lbl.Parent = pill
-	return lbl
-end
-
-local pillPlaced = makePill(badgeRow, "Placed: 0", THEME.greenStatus, THEME.bgInput, 0, 0.36)
-local pillFail = makePill(badgeRow, "Fail: 0", THEME.redBright, THEME.bgInput, 0.36, 0.30)
-local pillBind = makePill(badgeRow, "Bind: 0", THEME.blueBadge, THEME.bgInput, 0.66, 0.34)
-
-refreshStatsSummary = function()
-	pillPlaced.Text = string.format("Placed: %d", lastPlacedCount)
-	pillFail.Text = string.format("Fail: %d", lastFailedCount)
-	pillBind.Text = string.format("Bind: %d", lastBindingsCount)
-end
-
-local origSetProgress = setProgressBar
-setProgressBar = function(ratio)
-	origSetProgress(ratio)
-	local clamped = math.clamp(tonumber(ratio) or 0, 0, 1)
-	progFill.Size = UDim2.new(clamped, 0, 1, 0)
-	progPctLabel.Text = string.format("%d%%", math.floor(clamped * 100 + 0.5))
-end
-
--- =========================================================================
--- 2) PREVIEW PAGE (Ghost Preview + Axis Draggers + Nudge + Rotation)
--- =========================================================================
-local _, prevCardBody = makeSectionCard(pages.Preview, "Ghost Preview & Offset", "📦", 1, 148)
-
-local previewToggleBtn = Instance.new("TextButton")
-previewToggleBtn.Name = "PreviewButton"
-previewToggleBtn.Size = UDim2.new(1, 0, 0, 30)
-previewToggleBtn.BackgroundColor3 = THEME.redPrimary
-previewToggleBtn.Font = Enum.Font.GothamBold
-previewToggleBtn.TextSize = 11.5
-previewToggleBtn.TextColor3 = THEME.textPrimary
-previewToggleBtn.Text = "Toggle Preview (Axis Draggers)"
-previewToggleBtn.Parent = prevCardBody
-round(previewToggleBtn, 7)
-
-local nudgeGrid = Instance.new("Frame")
-nudgeGrid.Size = UDim2.new(1, 0, 0, 52)
-nudgeGrid.Position = UDim2.new(0, 0, 0, 36)
-nudgeGrid.BackgroundTransparency = 1
-nudgeGrid.Parent = prevCardBody
-
-local gridLayout = Instance.new("UIGridLayout")
-gridLayout.CellSize = UDim2.new(0.32, 0, 0, 24)
-gridLayout.CellPadding = UDim2.new(0.02, 0, 0, 4)
-gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
-gridLayout.Parent = nudgeGrid
-
-local nudgeAmountRow = Instance.new("Frame")
-nudgeAmountRow.Size = UDim2.new(1, 0, 0, 24)
-nudgeAmountRow.Position = UDim2.new(0, 0, 1, -24)
-nudgeAmountRow.BackgroundTransparency = 1
-nudgeAmountRow.Parent = prevCardBody
-
-local nudgeLbl = Instance.new("TextLabel")
-nudgeLbl.Size = UDim2.new(0.55, 0, 1, 0)
-nudgeLbl.BackgroundTransparency = 1
-nudgeLbl.Font = Enum.Font.GothamMedium
-nudgeLbl.TextSize = 11
-nudgeLbl.TextXAlignment = Enum.TextXAlignment.Left
-nudgeLbl.TextColor3 = THEME.textSecondary
-nudgeLbl.Text = "Nudge Step (studs)"
-nudgeLbl.Parent = nudgeAmountRow
-
-local nudgeBox = Instance.new("TextBox")
-nudgeBox.Name = "NudgeAmountBox"
-nudgeBox.Size = UDim2.new(0.45, 0, 1, 0)
-nudgeBox.Position = UDim2.new(0.55, 0, 0, 0)
-nudgeBox.BackgroundColor3 = THEME.bgInput
-nudgeBox.Font = Enum.Font.GothamSemibold
-nudgeBox.TextSize = 11
-nudgeBox.TextColor3 = THEME.textPrimary
-nudgeBox.Text = tostring(nudgeAmount)
-nudgeBox.ClearTextOnFocus = false
-nudgeBox.Parent = nudgeAmountRow
-round(nudgeBox, 6)
-border(nudgeBox, THEME.strokeSubtle, 1, 0.25)
-
-nudgeBox.FocusLost:Connect(function()
-	local parsed = tonumber(nudgeBox.Text)
-	if parsed then
-		nudgeAmount = parsed
-	else
-		nudgeBox.Text = tostring(nudgeAmount)
-	end
-end)
-
-local function applyNudge(deltaVec)
-	local step = tonumber(nudgeBox.Text) or nudgeAmount
-	nudgeAmount = step
-	nudgeBox.Text = tostring(step)
-	nudgeOffset += deltaVec * step
-	if previewEnabled then
-		refreshPreview(statusLabel, false)
-	else
-		statusLabel.Text = string.format(
-			"Offset: %.1f, %.1f, %.1f",
-			nudgeOffset.X, nudgeOffset.Y, nudgeOffset.Z
-		)
-	end
-end
-
-local nudgeSpecs = {
-	{ label = "Up", order = 1, vec = Vector3.new(0, 1, 0) },
-	{ label = "Down", order = 2, vec = Vector3.new(0, -1, 0) },
-	{ label = "Left", order = 3, vec = Vector3.new(-1, 0, 0) },
-	{ label = "Right", order = 4, vec = Vector3.new(1, 0, 0) },
-	{ label = "Back", order = 5, vec = Vector3.new(0, 0, 1) },
-	{ label = "Forward", order = 6, vec = Vector3.new(0, 0, -1) },
-}
-
-for _, spec in ipairs(nudgeSpecs) do
-	local nBtn = Instance.new("TextButton")
-	nBtn.Name = "Nudge_" .. spec.label
-	nBtn.LayoutOrder = spec.order
-	nBtn.BackgroundColor3 = THEME.bgInput
-	nBtn.Font = Enum.Font.GothamSemibold
-	nBtn.TextSize = 10.5
-	nBtn.TextColor3 = THEME.textPrimary
-	nBtn.Text = spec.label
-	nBtn.Parent = nudgeGrid
-	round(nBtn, 6)
-	border(nBtn, THEME.strokeSubtle, 1, 0.25)
-
-	nBtn.MouseButton1Click:Connect(function()
-		applyNudge(spec.vec)
-	end)
-end
-
-local _, rotCardBody = makeSectionCard(pages.Preview, "Rotation & Reset", "🔄", 2, 114)
-
-local rotGrid = Instance.new("Frame")
-rotGrid.Size = UDim2.new(1, 0, 0, 52)
-rotGrid.BackgroundTransparency = 1
-rotGrid.Parent = rotCardBody
-
-local rotGridLayout = Instance.new("UIGridLayout")
-rotGridLayout.CellSize = UDim2.new(0.49, 0, 0, 24)
-rotGridLayout.CellPadding = UDim2.new(0.02, 0, 0, 4)
-rotGridLayout.SortOrder = Enum.SortOrder.LayoutOrder
-rotGridLayout.Parent = rotGrid
-
-local rotStepRow = Instance.new("Frame")
-rotStepRow.Size = UDim2.new(1, 0, 0, 24)
-rotStepRow.Position = UDim2.new(0, 0, 1, -24)
-rotStepRow.BackgroundTransparency = 1
-rotStepRow.Parent = rotCardBody
-
-local rotStepLbl = Instance.new("TextLabel")
-rotStepLbl.Size = UDim2.new(0.55, 0, 1, 0)
-rotStepLbl.BackgroundTransparency = 1
-rotStepLbl.Font = Enum.Font.GothamMedium
-rotStepLbl.TextSize = 11
-rotStepLbl.TextXAlignment = Enum.TextXAlignment.Left
-rotStepLbl.TextColor3 = THEME.textSecondary
-rotStepLbl.Text = "Rotate Step (deg)"
-rotStepLbl.Parent = rotStepRow
-
-local rotStepBox = Instance.new("TextBox")
-rotStepBox.Name = "RotateStepBox"
-rotStepBox.Size = UDim2.new(0.45, 0, 1, 0)
-rotStepBox.Position = UDim2.new(0.55, 0, 0, 0)
-rotStepBox.BackgroundColor3 = THEME.bgInput
-rotStepBox.Font = Enum.Font.GothamSemibold
-rotStepBox.TextSize = 11
-rotStepBox.TextColor3 = THEME.textPrimary
-rotStepBox.Text = tostring(rotateStepDeg)
-rotStepBox.ClearTextOnFocus = false
-rotStepBox.Parent = rotStepRow
-round(rotStepBox, 6)
-border(rotStepBox, THEME.strokeSubtle, 1, 0.25)
-
-rotStepBox.FocusLost:Connect(function()
-	local parsed = tonumber(rotStepBox.Text)
-	if parsed then
-		rotateStepDeg = parsed
-	else
-		rotStepBox.Text = tostring(rotateStepDeg)
-	end
-end)
-
-local function applyRotate(yawDeg, pitchDeg)
-	local step = tonumber(rotStepBox.Text) or rotateStepDeg
-	rotateStepDeg = step
-	rotStepBox.Text = tostring(step)
-	local deltaRot = CFrame.Angles(math.rad((pitchDeg or 0) * step), math.rad((yawDeg or 0) * step), 0)
-	previewRotation = deltaRot * previewRotation
-	if previewEnabled then
-		refreshPreview(statusLabel, false)
-	else
-		statusLabel.Text = string.format("Rotate Step: %.1f deg", step)
-	end
-end
-
-local rotSpecs = {
-	{ label = "Rot Left", order = 1, yaw = -1, pitch = 0 },
-	{ label = "Rot Right", order = 2, yaw = 1, pitch = 0 },
-	{ label = "Rot Up", order = 3, yaw = 0, pitch = 1 },
-	{ label = "Rot Down", order = 4, yaw = 0, pitch = -1 },
-}
-
-for _, spec in ipairs(rotSpecs) do
-	local rBtn = Instance.new("TextButton")
-	rBtn.Name = "Rot_" .. string.gsub(spec.label, "%s+", "")
-	rBtn.LayoutOrder = spec.order
-	rBtn.BackgroundColor3 = THEME.bgInput
-	rBtn.Font = Enum.Font.GothamSemibold
-	rBtn.TextSize = 10.5
-	rBtn.TextColor3 = THEME.textPrimary
-	rBtn.Text = spec.label
-	rBtn.Parent = rotGrid
-	round(rBtn, 6)
-	border(rBtn, THEME.strokeSubtle, 1, 0.25)
-
-	rBtn.MouseButton1Click:Connect(function()
-		applyRotate(spec.yaw, spec.pitch)
-	end)
-end
-
-local function togglePreviewState()
-	previewEnabled = not previewEnabled
-	if previewEnabled then
-		previewToggleBtn.Text = "Hide Preview"
-		previewToggleBtn.BackgroundColor3 = THEME.redDark
-		quickPreviewBtn.Text = "Hide"
-		refreshPreview(statusLabel, true)
-	else
-		previewToggleBtn.Text = "Toggle Preview (Axis Draggers)"
-		previewToggleBtn.BackgroundColor3 = THEME.redPrimary
-		quickPreviewBtn.Text = "Preview"
-		clearPreview()
-		statusLabel.Text = "Status: Preview hidden"
-	end
-end
-
-previewToggleBtn.MouseButton1Click:Connect(togglePreviewState)
-quickPreviewBtn.MouseButton1Click:Connect(togglePreviewState)
-
--- =========================================================================
--- 3) EXPORT PAGE (Plot Export + Bound Function Blocks)
--- =========================================================================
-local _, exportCardBody = makeSectionCard(pages.Export, "Export Plot & Bindings", "💾", 1, 166)
-
-local function getOtherPlotNames()
-	local otherZones = getAllZones(true)
-	if #otherZones > 0 then
-		local names = {}
-		for _, z in ipairs(otherZones) do
-			table.insert(names, z.Name)
+BuildLeft:createToggle({
+	text = "Auto Build",
+	state = State.AutoBuild,
+	callback = function(enabled)
+		State.AutoBuild = enabled
+		refreshStatus()
+		if enabled and not State.Building then
+			task.spawn(runBuildSequence)
 		end
-		return names
-	end
-	local fallbackZones = getAllZones(false)
-	if #fallbackZones > 0 then
-		local names = {}
-		for _, z in ipairs(fallbackZones) do
-			table.insert(names, z.Name)
+	end,
+})
+
+BuildLeft:createButton({
+	text = "Run Single Build Pass",
+	callback = function()
+		task.spawn(runBuildSequence)
+	end,
+})
+
+BuildLeft:createButton({
+	text = "Cancel Build",
+	callback = function()
+		State.CancelRequested = true
+		State.AutoBuild = false
+		refreshStatus()
+	end,
+})
+
+BuildLeft:createKeybind({
+	text = "Trigger Build Keybind",
+	default = "B",
+	callback = function()
+		if not State.Building then
+			task.spawn(runBuildSequence)
 		end
-		return names
-	end
-	return { "No plot zones found" }
-end
+	end,
+})
 
-local otherPlotList = getOtherPlotNames()
-selectedSourceZoneName = otherPlotList[1]
+BuildRight:createSlider({
+	text = "Batch Size",
+	min = 1,
+	max = 100,
+	step = 1,
+	default = State.BatchSize,
+	callback = function(v)
+		State.BatchSize = v
+	end,
+})
 
-local sourcePlotDropdown = makeDropdown(exportCardBody, "Source Plot Zone", otherPlotList, selectedSourceZoneName, function(choice)
-	selectedSourceZoneName = choice
-	if choice and choice ~= "No plot zones found" then
-		saveFileNameInput = choice .. ".Build"
-	end
-end, 1)
+BuildRight:createSlider({
+	text = "Batch Delay (s)",
+	min = 0,
+	max = 1,
+	step = 2,
+	default = State.BatchDelay,
+	callback = function(v)
+		State.BatchDelay = v
+	end,
+})
 
-local saveNameRow = Instance.new("Frame")
-saveNameRow.Size = UDim2.new(1, 0, 0, 46)
-saveNameRow.Position = UDim2.new(0, 0, 0, 56)
-saveNameRow.BackgroundTransparency = 1
-saveNameRow.Parent = exportCardBody
+BuildRight:createSlider({
+	text = "Placement Cooldown (s)",
+	min = 0,
+	max = 0.5,
+	step = 2,
+	default = State.PlacementCooldown,
+	callback = function(v)
+		State.PlacementCooldown = v
+	end,
+})
 
-local saveNameLbl = Instance.new("TextLabel")
-saveNameLbl.Size = UDim2.new(1, 0, 0, 15)
-saveNameLbl.BackgroundTransparency = 1
-saveNameLbl.Font = Enum.Font.GothamMedium
-saveNameLbl.TextSize = 10.5
-saveNameLbl.TextXAlignment = Enum.TextXAlignment.Left
-saveNameLbl.TextColor3 = THEME.textSecondary
-saveNameLbl.Text = "Output File Name (.Build)"
-saveNameLbl.Parent = saveNameRow
+--// Preview & Spatial Grid SubTab
+local PreviewSub = PreviewTab:createSubTab({ text = "Ghost & Grid" })
+local PreviewLeft = PreviewSub:createSection({ position = "Left", text = "Ghost Preview" })
+local PreviewRight = PreviewSub:createSection({ position = "Right", text = "Spatial Grid" })
 
-local saveNameBox = Instance.new("TextBox")
-saveNameBox.Name = "SaveFileNameBox"
-saveNameBox.Size = UDim2.new(1, 0, 0, 29)
-saveNameBox.Position = UDim2.new(0, 0, 0, 17)
-saveNameBox.BackgroundColor3 = THEME.bgInput
-saveNameBox.Font = Enum.Font.GothamSemibold
-saveNameBox.TextSize = 11
-saveNameBox.TextColor3 = THEME.textPrimary
-saveNameBox.Text = saveFileNameInput
-saveNameBox.ClearTextOnFocus = false
-saveNameBox.Parent = saveNameRow
-round(saveNameBox, 7)
-border(saveNameBox, THEME.strokeSubtle, 1, 0.25)
+PreviewLeft:createToggle({
+	text = "Enable Ghost Preview",
+	state = State.GhostPreview,
+	callback = function(enabled)
+		State.GhostPreview = enabled
+		updateGhostPreview(getActiveBlocks())
+	end,
+})
 
-saveNameBox.FocusLost:Connect(function()
-	if saveNameBox.Text ~= "" then
-		saveFileNameInput = saveNameBox.Text
-	else
-		saveNameBox.Text = saveFileNameInput
-	end
-end)
+PreviewLeft:createToggle({
+	text = "Draggable Ghost Origin",
+	state = State.GhostDraggable,
+	callback = function(enabled)
+		State.GhostDraggable = enabled
+	end,
+})
 
-local savePlotBtn = Instance.new("TextButton")
-savePlotBtn.Name = "SavePlotButton"
-savePlotBtn.Size = UDim2.new(1, 0, 0, 32)
-savePlotBtn.Position = UDim2.new(0, 0, 1, -32)
-savePlotBtn.BackgroundColor3 = THEME.redPrimary
-savePlotBtn.Font = Enum.Font.GothamBold
-savePlotBtn.TextSize = 11.5
-savePlotBtn.TextColor3 = THEME.textPrimary
-savePlotBtn.Text = "Export Plot (.Build + Bindings)"
-savePlotBtn.Parent = exportCardBody
-round(savePlotBtn, 7)
+PreviewLeft:createPicker({
+	text = "Ghost & Grid Accent",
+	default = State.GhostColor,
+	callback = function(color)
+		State.GhostColor = color
+		updateGhostPreview(getActiveBlocks())
+		rebuildSpatialGrid(getActiveBlocks())
+	end,
+})
 
-savePlotBtn.MouseButton1Click:Connect(function()
-	if typeof(writefile) ~= "function" then
-		statusLabel.Text = "Status: writefile unsupported"
-		return
-	end
-	local targetZone = selectedSourceZoneName and workspace:FindFirstChild(selectedSourceZoneName)
-	if not targetZone then
-		statusLabel.Text = "Status: Target plot not found"
-		return
-	end
+PreviewLeft:createButton({
+	text = "Snap Origin to Player",
+	callback = function()
+		local char = localPlayer.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if root then
+			State.OriginCFrame = CFrame.new(root.Position + Vector3.new(0, -2.5, -8))
+			local blocks = getActiveBlocks()
+			rebuildSpatialGrid(blocks)
+			updateGhostPreview(blocks)
+			refreshStatus()
+		end
+	end,
+})
 
-	local payload, count = exportPlotToV2(targetZone)
-	if not payload or count == 0 then
-		statusLabel.Text = "Status: No blocks found in " .. tostring(targetZone.Name)
-		return
-	end
+PreviewRight:createToggle({
+	text = "Show Spatial Grid Cells",
+	state = State.ShowGrid,
+	callback = function(enabled)
+		State.ShowGrid = enabled
+		rebuildSpatialGrid(getActiveBlocks())
+		refreshStatus()
+	end,
+})
 
-	local rawName = (saveNameBox.Text ~= "" and saveNameBox.Text) or saveFileNameInput
-	if not string.find(rawName, "%.Build$") then
-		rawName = rawName .. ".Build"
-	end
-	saveFileNameInput = rawName
-	saveNameBox.Text = rawName
+PreviewRight:createSlider({
+	text = "Grid Cell Size",
+	min = 1,
+	max = 16,
+	step = 1,
+	default = State.GridCellSize,
+	callback = function(v)
+		State.GridCellSize = v
+		local blocks = getActiveBlocks()
+		rebuildSpatialGrid(blocks)
+		updateGhostPreview(blocks)
+		refreshStatus()
+	end,
+})
 
-	ensureBuildFolder()
-	local encoded = encodeSingleLineV2(payload)
-	local ok = pcall(writefile, buildFolderName .. "/" .. rawName, encoded)
-	if ok then
-		invalidateBuildCache(rawName)
-		fileList = getBuildFiles()
-		selectedFile = rawName
-		fileDropdown.refresh(fileList, selectedFile)
-		syncBlockListFromFile(true)
-		statusLabel.Text = string.format("Saved %d parts (%d bind) → %s", count, #(payload.Bindings or {}), rawName)
-	else
-		statusLabel.Text = "Status: Failed writing " .. rawName
-	end
-end)
+--// Presets & JSON SubTab
+local ExportSub = ExportTab:createSubTab({ text = "JSON Import/Export" })
+local ExportLeft = ExportSub:createSection({ position = "Left", text = "Custom Build JSON" })
+local ExportRight = ExportSub:createSection({ position = "Right", text = "Clipboard & Cleanup" })
 
--- =========================================================================
--- 4) SETTINGS PAGE (Refresh & Reset Transform)
--- =========================================================================
-local _, settingsCardBody = makeSectionCard(pages.Settings, "KeliBuild Tools", "⚙", 1, 92)
+ExportLeft:createTextBox({
+	text = "Paste JSON Array",
+	default = "",
+	callback = function(txt)
+		State.CustomBuildJson = txt
+		local blocks, valid = getActiveBlocks()
+		rebuildSpatialGrid(blocks)
+		updateGhostPreview(blocks)
+		refreshStatus()
+		if txt ~= "" and not valid then
+			UI:notify({ title = "KeliBuild", text = "Invalid JSON; keeping active preset.", duration = 2.5 })
+		end
+	end,
+})
 
-local settingsRow = Instance.new("Frame")
-settingsRow.Size = UDim2.new(1, 0, 0, 34)
-settingsRow.BackgroundTransparency = 1
-settingsRow.Parent = settingsCardBody
-
-local refreshBtn = Instance.new("TextButton")
-refreshBtn.Size = UDim2.new(0.49, -2, 1, 0)
-refreshBtn.BackgroundColor3 = THEME.redPrimary
-refreshBtn.Font = Enum.Font.GothamBold
-refreshBtn.TextSize = 11
-refreshBtn.TextColor3 = THEME.textPrimary
-refreshBtn.Text = "↻ Refresh Plots & Files"
-refreshBtn.Parent = settingsRow
-round(refreshBtn, 7)
-
-local resetTransformBtn = Instance.new("TextButton")
-resetTransformBtn.Size = UDim2.new(0.49, -2, 1, 0)
-resetTransformBtn.Position = UDim2.new(0.51, 2, 0, 0)
-resetTransformBtn.BackgroundColor3 = THEME.bgInput
-resetTransformBtn.Font = Enum.Font.GothamBold
-resetTransformBtn.TextSize = 11
-resetTransformBtn.TextColor3 = THEME.textPrimary
-resetTransformBtn.Text = "Reset Offset & Rot"
-resetTransformBtn.Parent = settingsRow
-round(resetTransformBtn, 7)
-border(resetTransformBtn, THEME.strokeSubtle, 1, 0.25)
-
-refreshBtn.MouseButton1Click:Connect(function()
-	invalidateBuildCache(nil)
-	fileList = getBuildFiles()
-	if not table.find(fileList, selectedFile) then
-		selectedFile = fileList[1] or "None"
-	end
-	fileDropdown.refresh(fileList, selectedFile)
-	syncBlockListFromFile(true)
-
-	otherPlotList = getOtherPlotNames()
-	if not table.find(otherPlotList, selectedSourceZoneName) then
-		selectedSourceZoneName = otherPlotList[1]
-	end
-	sourcePlotDropdown.refresh(otherPlotList, selectedSourceZoneName)
-	statusLabel.Text = "Status: Refreshed plots & build files"
-end)
-
-resetTransformBtn.MouseButton1Click:Connect(function()
-	nudgeOffset = Vector3.zero
-	previewRotation = CFrame.identity
-	if previewEnabled then
-		refreshPreview(statusLabel, false)
-	end
-	statusLabel.Text = "Status: Offset & rotation reset to zero"
-end)
-
-local function setButtonState(running)
-	autoBuildRunning = running
-	if running then
-		toggleBtn.Text = "Stop Build"
-		toggleBtn.BackgroundColor3 = THEME.redDark
-	else
-		toggleBtn.Text = "Start Build"
-		toggleBtn.BackgroundColor3 = THEME.redPrimary
-	end
-end
-
--- 4-Batch Build Execution
-local function runAutoBuild()
-	if selectedFile == "None" then
-		statusLabel.Text = "Status: No file selected"
-		setButtonState(false)
-		return
-	end
-
-	setProgressBar(0.05)
-	statusLabel.Text = "Loading build file..."
-	local entries, bindings = loadBuildData(selectedFile)
-	if not entries or #entries == 0 then
-		statusLabel.Text = "Status: Invalid or empty file"
-		setButtonState(false)
-		return
-	end
-
-	if not getHRP() then
-		statusLabel.Text = "Status: Character missing"
-		setButtonState(false)
-		return
-	end
-
-	local zone = getPlayerZone()
-	local zonePart = getZonePart(zone)
-	if not zonePart then
-		statusLabel.Text = "Status: Build zone missing"
-		setButtonState(false)
-		return
-	end
-
-	local buildTool = equipTool("BuildingTool")
-	if not buildTool or not buildTool:FindFirstChild("RF") then
-		statusLabel.Text = "Status: BuildingTool/RF missing"
-		setButtonState(false)
-		return
-	end
-
-	statusLabel.Text = string.format("Centering %d parts...", #entries)
-	local plotSurfaceCF = getPlotSurfaceCFrame(zonePart)
-	local boundsCenter, minY = computeEntryBounds(entries)
-	currentPlotOriginCF = plotSurfaceCF
-	currentBoundsCenter = boundsCenter
-	currentMinY = minY
-
-	local staticEntries = {}
-	local functionEntries = {}
-	for i, item in ipairs(entries) do
-		if item.isFunction then
-			table.insert(functionEntries, item)
+ExportRight:createButton({
+	text = "Copy Active Build JSON",
+	callback = function()
+		local blocks = getActiveBlocks()
+		local encoded = HttpService:JSONEncode(blocks)
+		if typeof(setclipboard) == "function" then
+			setclipboard(encoded)
+			UI:notify({ title = "KeliBuild", text = "Copied build JSON to clipboard.", duration = 2.5 })
 		else
-			table.insert(staticEntries, item)
+			UI:notify({ title = "KeliBuild", text = "Clipboard API unavailable in this environment.", duration = 2.5 })
 		end
-	end
+	end,
+})
 
-	local blockCountCache = {}
-	local startClock = os.clock()
-	local lastWindowClock = startClock
-	local lastWindowDone = 0
-	local rollingRate = 0
-	local totalItems = math.max(#entries, 1)
+ExportRight:createButton({
+	text = "Clear Ghost & Grid Visuals",
+	callback = function()
+		clearGhostPreview()
+		clearGridVisuals()
+		UI:notify({ title = "KeliBuild", text = "Cleared ghost and grid parts.", duration = 2 })
+	end,
+})
 
-	local function formatSpeed(doneCount)
-		local now = os.clock()
-		local dt = now - lastWindowClock
-		if dt >= 0.4 then
-			rollingRate = (doneCount - lastWindowDone) / dt
-			lastWindowClock = now
-			lastWindowDone = doneCount
-		elseif rollingRate == 0 then
-			rollingRate = doneCount / math.max(now - startClock, 0.05)
-		end
-		return rollingRate
-	end
+--// 7. Save / Theme Manager
+UI:createManager({ folderName = "KeliBuild" })
 
-	setProgressBar(0.1)
-	statusLabel.Text = string.format("Batch 1/4 Static (%d)...", #staticEntries)
-	local staticOk, staticFail = runConcurrentBatch(
-		staticEntries, buildTool, zonePart, plotSurfaceCF, boundsCenter, minY, blockCountCache,
-		function(done, total)
-			setProgressBar(0.1 + 0.55 * (done / math.max(total, 1)))
-			statusLabel.Text = string.format("B1 Static: %d/%d (%.1f/s)", done, total, formatSpeed(done))
-		end
-	)
-
-	local funcOk, funcFail = 0, 0
-	if autoBuildRunning and #functionEntries > 0 then
-		lastWindowClock = os.clock()
-		lastWindowDone = 0
-		rollingRate = 0
-		statusLabel.Text = string.format("Batch 2/4 Function (%d)...", #functionEntries)
-		funcOk, funcFail = runConcurrentBatch(
-			functionEntries, buildTool, zonePart, plotSurfaceCF, boundsCenter, minY, blockCountCache,
-			function(done, total)
-				setProgressBar(0.65 + 0.15 * (done / math.max(total, 1)))
-				statusLabel.Text = string.format("B2 Func: %d/%d (%.1f/s)", done, total, formatSpeed(done))
-			end
-		)
-	end
-
-	local sharedCache = nil
-	if autoBuildRunning and (#entries > 0 or #bindings > 0) then
-		setProgressBar(0.82)
-		sharedCache = buildCandidateCache(zone, statusLabel)
-	end
-
-	if autoBuildRunning and #entries > 0 then
-		local scaleTool = equipTool("ScalingTool")
-		setProgressBar(0.86)
-		statusLabel.Text = string.format("Batch 3/4 Props (%d)...", #entries)
-		applyPropertiesBatch(entries, scaleTool, zone, plotSurfaceCF, boundsCenter, minY, sharedCache, statusLabel)
-	end
-
-	local appliedBindings = 0
-	if autoBuildRunning and #bindings > 0 then
-		setProgressBar(0.95)
-		statusLabel.Text = string.format("Batch 4/4 Bindings (%d)...", #bindings)
-		appliedBindings = applyBindingsBatch(bindings, entries, plotSurfaceCF, boundsCenter, minY, zone, sharedCache)
-	end
-
-	lastPlacedCount = staticOk + funcOk
-	lastFailedCount = staticFail + funcFail
-	lastBindingsCount = appliedBindings
-	refreshStatsSummary()
-
-	if not autoBuildRunning then
-		statusLabel.Text = string.format("Stopped (%d ok, %d fail)", lastPlacedCount, lastFailedCount)
-	else
-		setProgressBar(1)
-		statusLabel.Text = string.format(
-			"Done: %d placed, %d fail, %d bind",
-			lastPlacedCount, lastFailedCount, lastBindingsCount
-		)
-	end
-	setButtonState(false)
-end
-
-toggleBtn.MouseButton1Click:Connect(function()
-	if autoBuildRunning then
-		autoBuildRunning = false
-		toggleBtn.Text = "Stopping..."
-	else
-		setButtonState(true)
-		task.spawn(runAutoBuild)
-	end
-end)
-
-selectTab("Build")
+-- Initial grid & telemetry sync
+rebuildSpatialGrid(getActiveBlocks())
+refreshStatus()
+UI:notify({ title = "KeliBuild", text = "Loaded and hooked to UI.", duration = 2.5 })
