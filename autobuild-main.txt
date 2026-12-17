@@ -1,4 +1,4 @@
--- Auto Builder (Universal Format + Scale-Dupe Mode + Low-Lag Preview + 4-Batch Build)
+-- Auto Builder (Universal Format + Span-Stretch Completion + Low-Lag Preview + 4-Batch Build)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -17,6 +17,7 @@ local PROPERTY_YIELD_EVERY = 350
 local CACHE_YIELD_EVERY = 600
 local GRID_CELL_SIZE = 10
 local SCALE_DUPE_MIN_SIZE = 0.05
+local SPAN_TOLERANCE = 0.15
 
 -- State
 local autoBuildRunning = false
@@ -314,6 +315,115 @@ local function sanitizeScaleSize(sz)
 	return Vector3.new(clampAxis(sz.X), clampAxis(sz.Y), clampAxis(sz.Z))
 end
 
+local function nearlyEqual(a, b, tol)
+	return math.abs((a or 0) - (b or 0)) <= (tol or SPAN_TOLERANCE)
+end
+
+-- Compress collinear runs of same-block, same-rotation entries into single stretched span entries
+-- when owned stock is lower than needed so builds can complete with fewer placements + ScalingTool.
+local function buildSpanCompressedEntries(entries)
+	local neededByBlock = {}
+	for _, item in ipairs(entries) do
+		if not item.isFunction and type(item.block) == "string" and item.block ~= "" then
+			neededByBlock[item.block] = (neededByBlock[item.block] or 0) + 1
+		end
+	end
+
+	local consumed = {}
+	local out = {}
+	local compressedRuns = 0
+
+	local function tryMergeAxis(seedIdx, axisKey)
+		local seed = entries[seedIdx]
+		if consumed[seedIdx] or seed.isFunction then return nil end
+
+		local otherA = (axisKey == "X") and "Y" or "X"
+		local otherB = (axisKey == "Z") and "Y" or "Z"
+		if otherA == otherB then otherB = "Z" end
+
+		local seedPos = seed.cf.Position
+		local seedSize = seed.size
+		local seedRot = seed.cf.Rotation
+
+		local runIndices = { seedIdx }
+		local minCoord = seedPos[axisKey] - seedSize[axisKey] * 0.5
+		local maxCoord = seedPos[axisKey] + seedSize[axisKey] * 0.5
+
+		for j = 1, #entries do
+			if j ~= seedIdx and not consumed[j] then
+				local cand = entries[j]
+				if not cand.isFunction and cand.block == seed.block and cand.cf.Rotation == seedRot then
+					local cPos = cand.cf.Position
+					local cSize = cand.size
+					if nearlyEqual(cPos[otherA], seedPos[otherA])
+						and nearlyEqual(cPos[otherB], seedPos[otherB])
+						and nearlyEqual(cSize[otherA], seedSize[otherA])
+						and nearlyEqual(cSize[otherB], seedSize[otherB]) then
+						local cMin = cPos[axisKey] - cSize[axisKey] * 0.5
+						local cMax = cPos[axisKey] + cSize[axisKey] * 0.5
+						if cMin <= maxCoord + SPAN_TOLERANCE and cMax >= minCoord - SPAN_TOLERANCE then
+							table.insert(runIndices, j)
+							if cMin < minCoord then minCoord = cMin end
+							if cMax > maxCoord then maxCoord = cMax end
+						end
+					end
+				end
+			end
+		end
+
+		if #runIndices < 2 then
+			return nil
+		end
+
+		local spanLen = math.max(SCALE_DUPE_MIN_SIZE, maxCoord - minCoord)
+		local midCoord = (minCoord + maxCoord) * 0.5
+		local newPos = Vector3.new(
+			axisKey == "X" and midCoord or seedPos.X,
+			axisKey == "Y" and midCoord or seedPos.Y,
+			axisKey == "Z" and midCoord or seedPos.Z
+		)
+		local newSize = Vector3.new(
+			axisKey == "X" and spanLen or seedSize.X,
+			axisKey == "Y" and spanLen or seedSize.Y,
+			axisKey == "Z" and spanLen or seedSize.Z
+		)
+
+		for _, idx in ipairs(runIndices) do
+			consumed[idx] = true
+		end
+		compressedRuns += (#runIndices - 1)
+
+		return {
+			id = seed.id,
+			block = seed.block,
+			isFunction = false,
+			cf = CFrame.new(newPos) * seedRot,
+			size = newSize,
+			props = seed.props,
+			_spanMerged = true,
+		}
+	end
+
+	for i, item in ipairs(entries) do
+		if not consumed[i] then
+			local owned = getBlockCount(item.block)
+			local needed = neededByBlock[item.block] or 0
+			local merged = nil
+			if not item.isFunction and owned < needed then
+				merged = tryMergeAxis(i, "X") or tryMergeAxis(i, "Y") or tryMergeAxis(i, "Z")
+			end
+			if merged then
+				table.insert(out, merged)
+			else
+				consumed[i] = true
+				table.insert(out, item)
+			end
+		end
+	end
+
+	return out, compressedRuns
+end
+
 -- Spatial Grid Bucket Cache for High-Detail Lookup
 local function cellKeyFromPos(pos)
 	local cx = math.floor(pos.X / GRID_CELL_SIZE)
@@ -419,32 +529,13 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 	return bestObj
 end
 
--- Scale-Dupe Helper: Stretches an existing block of the same type to cover a target span/position
-local function applyScaleDupeStretch(item, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache)
-	if not scaleDupeEnabled or not scaleTool then return false end
-	local scaleRF = scaleTool:FindFirstChild("RF")
-	if not scaleRF then return false end
-
-	local cache = sharedCache or buildCandidateCache(zone)
-	local nameList = cache.byName[item.block]
-	if not nameList or #nameList == 0 then return false end
-
-	local donor = nameList[1]
-	if not donor or not donor.obj or not donor.obj.Parent then return false end
-
-	local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
-	local desiredSize = sanitizeScaleSize(item.size)
-	pcall(scaleRF.InvokeServer, scaleRF, donor.obj, desiredSize, targetCF)
-	return true
-end
-
 -- Persistent Worker Pool Batch Runner (No Artificial Delays, Minimal Allocation)
-local function runConcurrentBatch(items, buildTool, scaleTool, zonePart, zoneObj, plotOriginCF, boundsCenter, blockCountCache, sharedCache, onItemDone)
+local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache, onItemDone)
 	local total = #items
-	if total == 0 then return 0, 0, 0 end
+	if total == 0 then return 0, 0 end
 	local rf = buildTool and buildTool:FindFirstChild("RF")
 	if not rf or not zonePart then
-		return 0, total, 0
+		return 0, total
 	end
 
 	for _, item in ipairs(items) do
@@ -460,7 +551,6 @@ local function runConcurrentBatch(items, buildTool, scaleTool, zonePart, zoneObj
 	local finishedCount = 0
 	local okCount = 0
 	local failCount = 0
-	local dupeScaleCount = 0
 	local lastUiClock = 0
 
 	local function workerLoop()
@@ -482,9 +572,6 @@ local function runConcurrentBatch(items, buildTool, scaleTool, zonePart, zoneObj
 
 			local ok, res = pcall(rf.InvokeServer, rf, bName, countArg, zonePart, relCF, anchored, targetCF, false)
 			if ok and res ~= false then
-				okCount += 1
-			elseif scaleDupeEnabled and scaleTool and applyScaleDupeStretch(item, scaleTool, zoneObj, plotOriginCF, boundsCenter, sharedCache) then
-				dupeScaleCount += 1
 				okCount += 1
 			else
 				failCount += 1
@@ -518,7 +605,7 @@ local function runConcurrentBatch(items, buildTool, scaleTool, zonePart, zoneObj
 	if onItemDone then
 		onItemDone(total, total)
 	end
-	return okCount, failCount, dupeScaleCount
+	return okCount, failCount
 end
 
 -- Batch 3: Properties & Scaling (Skips Scaling When Size Already Matches)
@@ -1862,14 +1949,14 @@ scaleDupeBtn.BackgroundColor3 = Color3.fromRGB(58, 92, 148)
 scaleDupeBtn.Font = Enum.Font.GothamBold
 scaleDupeBtn.TextSize = 11
 scaleDupeBtn.TextColor3 = Color3.fromRGB(235, 244, 255)
-scaleDupeBtn.Text = "Scale-Dupe Fallback: ON"
+scaleDupeBtn.Text = "Span-Stretch Dupe: ON"
 scaleDupeBtn.LayoutOrder = 3
 scaleDupeBtn.Parent = buildPage
 corner(scaleDupeBtn, 7)
 
 scaleDupeBtn.MouseButton1Click:Connect(function()
 	scaleDupeEnabled = not scaleDupeEnabled
-	scaleDupeBtn.Text = scaleDupeEnabled and "Scale-Dupe Fallback: ON" or "Scale-Dupe Fallback: OFF"
+	scaleDupeBtn.Text = scaleDupeEnabled and "Span-Stretch Dupe: ON" or "Span-Stretch Dupe: OFF"
 	scaleDupeBtn.BackgroundColor3 = scaleDupeEnabled and Color3.fromRGB(58, 92, 148) or Color3.fromRGB(48, 52, 62)
 end)
 
@@ -2246,11 +2333,18 @@ local function runAutoBuild()
 	end
 
 	statusLabel.Text = "Loading build file..."
-	local entries, bindings = loadBuildData(selectedFile)
-	if not entries or #entries == 0 then
+	local loadedEntries, bindings = loadBuildData(selectedFile)
+	if not loadedEntries or #loadedEntries == 0 then
 		statusLabel.Text = "Status: Invalid or empty file"
 		setButtonState(false)
 		return
+	end
+
+	local entries = loadedEntries
+	local mergedSaved = 0
+	if scaleDupeEnabled then
+		statusLabel.Text = "Compressing collinear spans..."
+		entries, mergedSaved = buildSpanCompressedEntries(loadedEntries)
 	end
 
 	if not getHRP() then
@@ -2274,11 +2368,6 @@ local function runAutoBuild()
 		return
 	end
 
-	local scaleTool = scaleDupeEnabled and equipTool("ScalingTool") or nil
-	if scaleDupeEnabled then
-		equipTool("BuildingTool")
-	end
-
 	statusLabel.Text = string.format("Centering %d parts...", #entries)
 	local plotOriginCF = getPlotOriginCFrame()
 	local boundsCenter = computeEntryCenter(entries)
@@ -2298,8 +2387,6 @@ local function runAutoBuild()
 	end
 
 	local blockCountCache = {}
-	local sharedCache = scaleDupeEnabled and buildCandidateCache(zone, statusLabel) or nil
-	local totalDupedScale = 0
 	local startClock = os.clock()
 	local lastWindowClock = startClock
 	local lastWindowDone = 0
@@ -2319,13 +2406,12 @@ local function runAutoBuild()
 	end
 
 	statusLabel.Text = string.format("Batch 1/4 Static (%d)...", #staticEntries)
-	local staticOk, staticFail, staticDupe = runConcurrentBatch(
-		staticEntries, buildTool, scaleTool, zonePart, zone, plotOriginCF, boundsCenter, blockCountCache, sharedCache,
+	local staticOk, staticFail = runConcurrentBatch(
+		staticEntries, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache,
 		function(done, total)
 			statusLabel.Text = string.format("B1 Static: %d/%d (%.1f/s)", done, total, formatSpeed(done))
 		end
 	)
-	totalDupedScale += staticDupe
 
 	local funcOk, funcFail = 0, 0
 	if autoBuildRunning and #functionEntries > 0 then
@@ -2334,21 +2420,22 @@ local function runAutoBuild()
 		rollingRate = 0
 		statusLabel.Text = string.format("Batch 2/4 Function (%d)...", #functionEntries)
 		funcOk, funcFail = runConcurrentBatch(
-			functionEntries, buildTool, nil, zonePart, zone, plotOriginCF, boundsCenter, blockCountCache, sharedCache,
+			functionEntries, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache,
 			function(done, total)
 				statusLabel.Text = string.format("B2 Func: %d/%d (%.1f/s)", done, total, formatSpeed(done))
 			end
 		)
 	end
 
+	local sharedCache = nil
 	if autoBuildRunning and (#entries > 0 or #bindings > 0) then
 		sharedCache = buildCandidateCache(zone, statusLabel)
 	end
 
 	if autoBuildRunning and #entries > 0 then
-		local propScaleTool = equipTool("ScalingTool")
+		local scaleTool = equipTool("ScalingTool")
 		statusLabel.Text = string.format("Batch 3/4 Props (%d)...", #entries)
-		applyPropertiesBatch(entries, propScaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
+		applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
 	end
 
 	local appliedBindings = 0
@@ -2364,8 +2451,8 @@ local function runAutoBuild()
 		statusLabel.Text = string.format("Stopped (%d ok, %d fail)", totalPlaced, totalFailed)
 	else
 		statusLabel.Text = string.format(
-			"Done: %d placed, %d dupe-scale, %d fail, %d bind",
-			totalPlaced, totalDupedScale, totalFailed, appliedBindings
+			"Done: %d placed, %d span-saved, %d fail, %d bind",
+			totalPlaced, mergedSaved, totalFailed, appliedBindings
 		)
 	end
 	setButtonState(false)
