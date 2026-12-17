@@ -1,4 +1,4 @@
--- Auto Builder (Universal Format + Bound Function Blocks + Plot-Surface Positioning + Low-Lag Preview)
+-- Auto Builder (Accurate Plot-Surface Positioning + High Blocks/Sec + Bound Function Blocks)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -10,14 +10,15 @@ local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 local blockData = player:WaitForChild("Data")
 
--- Tuning (Zero artificial delays)
-local WORKER_COUNT = 28
-local MAX_CONCURRENT_SCALE = 28
-local PROPERTY_YIELD_EVERY = 350
-local CACHE_YIELD_EVERY = 600
-local GRID_CELL_SIZE = 10
+-- Tuning (High throughput + accurate plot positioning)
+local WORKER_COUNT = 64
+local MAX_CONCURRENT_SCALE = 48
+local PROPERTY_YIELD_EVERY = 800
+local CACHE_YIELD_EVERY = 1500
+local GRID_CELL_SIZE = 12
 local ZONE_MARGIN_STUDS = 12
-local USE_SURFACE_SPACE_FOR_RF = false -- Set true if BuildingTool RF expects CFrame relative to top of zonePart
+local UI_UPDATE_INTERVAL = 0.25
+local USE_SURFACE_SPACE_FOR_RF = false
 
 -- State
 local autoBuildRunning = false
@@ -229,7 +230,7 @@ local function equipTool(toolName)
 		pcall(function()
 			humanoid:EquipTool(tool)
 		end)
-		for _ = 1, 4 do
+		for _ = 1, 3 do
 			if char:FindFirstChild(toolName) then
 				break
 			end
@@ -337,14 +338,14 @@ local function computeEntryBounds(entries)
 		if pos.X > maxX then maxX = pos.X end
 		if pos.Y > maxY then maxY = pos.Y end
 		if pos.Z > maxZ then maxZ = pos.Z end
-		if i % 3000 == 0 then
+		if i % 6000 == 0 then
 			RunService.Heartbeat:Wait()
 		end
 	end
 	return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5), minY
 end
 
--- Standard autobuilder placement:
+-- Accurate positioning:
 -- * Plot-relative items: anchor directly on the target plot's top surface via ToWorldSpace
 -- * External / raw-coordinate items: center XZ on the plot, rest bottom at Y = 0 above plot surface
 local function getAnchoredCFrame(item, plotSurfaceCF, boundsCenter, minY)
@@ -390,12 +391,14 @@ local function getScalableObject(partOrModel)
 	return partOrModel
 end
 
--- Spatial Grid Bucket Cache for High-Detail Lookup
+-- Fast Spatial Grid Bucket Cache
 local function cellKeyFromPos(pos)
-	local cx = math.floor(pos.X / GRID_CELL_SIZE)
-	local cy = math.floor(pos.Y / GRID_CELL_SIZE)
-	local cz = math.floor(pos.Z / GRID_CELL_SIZE)
-	return string.format("%d:%d:%d", cx, cy, cz)
+	return string.format(
+		"%d:%d:%d",
+		math.floor(pos.X / GRID_CELL_SIZE),
+		math.floor(pos.Y / GRID_CELL_SIZE),
+		math.floor(pos.Z / GRID_CELL_SIZE)
+	)
 end
 
 local function buildCandidateCache(zone, statusLabel)
@@ -413,41 +416,39 @@ local function buildCandidateCache(zone, statusLabel)
 	local scanned = 0
 	for _, root in ipairs(roots) do
 		for _, desc in ipairs(root:GetDescendants()) do
-			if desc:IsA("Model") or desc:IsA("BasePart") then
-				local anchorPart = getTargetPart(desc)
-				if anchorPart then
-					local rec = {
-						obj = getScalableObject(desc),
-						part = anchorPart,
-					}
-					local bName = desc.Name
-					local list = byName[bName]
-					if not list then
-						list = {}
-						byName[bName] = list
-					end
-					table.insert(list, rec)
+			if desc:IsA("BasePart") or (desc:IsA("Model") and desc.PrimaryPart) then
+				local anchorPart = desc:IsA("BasePart") and desc or desc.PrimaryPart
+				local rec = {
+					obj = getScalableObject(desc),
+					part = anchorPart,
+				}
+				local bName = desc.Name
+				local list = byName[bName]
+				if not list then
+					list = {}
+					byName[bName] = list
+				end
+				table.insert(list, rec)
 
-					local cKey = cellKeyFromPos(anchorPart.Position)
-					local cellMap = byCellAndName[cKey]
-					if not cellMap then
-						cellMap = {}
-						byCellAndName[cKey] = cellMap
-					end
-					local cellList = cellMap[bName]
-					if not cellList then
-						cellList = {}
-						cellMap[bName] = cellList
-					end
-					table.insert(cellList, rec)
+				local cKey = cellKeyFromPos(anchorPart.Position)
+				local cellMap = byCellAndName[cKey]
+				if not cellMap then
+					cellMap = {}
+					byCellAndName[cKey] = cellMap
+				end
+				local cellList = cellMap[bName]
+				if not cellList then
+					cellList = {}
+					cellMap[bName] = cellList
+				end
+				table.insert(cellList, rec)
 
-					scanned += 1
-					if scanned % CACHE_YIELD_EVERY == 0 then
-						if statusLabel then
-							statusLabel.Text = string.format("Indexing parts: %d...", scanned)
-						end
-						RunService.Heartbeat:Wait()
+				scanned += 1
+				if scanned % CACHE_YIELD_EVERY == 0 then
+					if statusLabel then
+						statusLabel.Text = string.format("Indexing parts: %d...", scanned)
 					end
+					RunService.Heartbeat:Wait()
 				end
 			end
 		end
@@ -468,22 +469,48 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 	local cx = math.floor(targetPos.X / GRID_CELL_SIZE)
 	local cy = math.floor(targetPos.Y / GRID_CELL_SIZE)
 	local cz = math.floor(targetPos.Z / GRID_CELL_SIZE)
-	local step = math.max(1, math.ceil((maxDist or 6) / GRID_CELL_SIZE))
 
+	-- Fast path: check exact cell first
+	local exactMap = cache.byCellAndName[string.format("%d:%d:%d", cx, cy, cz)]
+	local exactList = exactMap and exactMap[blockName]
+	if exactList then
+		for _, entry in ipairs(exactList) do
+			local part = entry.part
+			if part and part.Parent then
+				local dx = part.Position.X - targetPos.X
+				local dy = part.Position.Y - targetPos.Y
+				local dz = part.Position.Z - targetPos.Z
+				local dSq = dx * dx + dy * dy + dz * dz
+				if dSq <= bestDistSq then
+					bestDistSq = dSq
+					bestObj = entry.obj
+				end
+			end
+		end
+		if bestObj and bestDistSq <= 0.25 then
+			return bestObj
+		end
+	end
+
+	local step = math.max(1, math.ceil((maxDist or 6) / GRID_CELL_SIZE))
 	for dx = -step, step do
 		for dy = -step, step do
 			for dz = -step, step do
-				local cellMap = cache.byCellAndName[string.format("%d:%d:%d", cx + dx, cy + dy, cz + dz)]
-				local cellList = cellMap and cellMap[blockName]
-				if cellList then
-					for _, entry in ipairs(cellList) do
-						local part = entry.part
-						if part and part.Parent then
-							local delta = part.Position - targetPos
-							local distSq = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
-							if distSq <= bestDistSq then
-								bestDistSq = distSq
-								bestObj = entry.obj
+				if not (dx == 0 and dy == 0 and dz == 0) then
+					local cellMap = cache.byCellAndName[string.format("%d:%d:%d", cx + dx, cy + dy, cz + dz)]
+					local cellList = cellMap and cellMap[blockName]
+					if cellList then
+						for _, entry in ipairs(cellList) do
+							local part = entry.part
+							if part and part.Parent then
+								local vx = part.Position.X - targetPos.X
+								local vy = part.Position.Y - targetPos.Y
+								local vz = part.Position.Z - targetPos.Z
+								local dSq = vx * vx + vy * vy + vz * vz
+								if dSq <= bestDistSq then
+									bestDistSq = dSq
+									bestObj = entry.obj
+								end
 							end
 						end
 					end
@@ -495,7 +522,7 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 	return bestObj
 end
 
--- Persistent Worker Pool Batch Runner (No Artificial Delays, Minimal Allocation)
+-- High-Throughput Worker Pool Batch Runner (Precomputed CFrames + Accurate Plot Positioning)
 local function runConcurrentBatch(items, buildTool, zonePart, plotSurfaceCF, boundsCenter, minY, blockCountCache, onItemDone)
 	local total = #items
 	if total == 0 then return 0, 0 end
@@ -504,20 +531,36 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotSurfaceCF, bou
 		return 0, total
 	end
 
-	for _, item in ipairs(items) do
+	local spaceAnchorCF = USE_SURFACE_SPACE_FOR_RF and plotSurfaceCF or zonePart.CFrame
+	local jobs = table.create(total)
+
+	for i = 1, total do
+		local item = items[i]
 		local bName = item.block
 		if blockCountCache[bName] == nil then
 			blockCountCache[bName] = getBlockCount(bName)
 		end
+		local ownedCount = blockCountCache[bName] or 1
+		local targetCF = getAnchoredCFrame(item, plotSurfaceCF, boundsCenter, minY)
+		local relCF = spaceAnchorCF:ToObjectSpace(targetCF)
+		local countArg = ownedCount > 0 and ownedCount or 1
+		local anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true
+
+		jobs[i] = {
+			bName = bName,
+			countArg = countArg,
+			relCF = relCF,
+			anchored = anchored,
+			targetCF = targetCF,
+		}
 	end
 
-	local spaceAnchorCF = USE_SURFACE_SPACE_FOR_RF and plotSurfaceCF or zonePart.CFrame
 	local nextIndex = 1
 	local liveWorkers = 0
 	local finishedCount = 0
 	local okCount = 0
 	local failCount = 0
-	local lastUiClock = 0
+	local lastUiClock = os.clock()
 
 	local function workerLoop()
 		liveWorkers += 1
@@ -528,15 +571,8 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotSurfaceCF, bou
 			end
 			nextIndex = idx + 1
 
-			local item = items[idx]
-			local bName = item.block
-			local ownedCount = blockCountCache[bName] or 1
-			local targetCF = getAnchoredCFrame(item, plotSurfaceCF, boundsCenter, minY)
-			local relCF = spaceAnchorCF:ToObjectSpace(targetCF)
-			local countArg = ownedCount > 0 and ownedCount or 1
-			local anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true
-
-			local ok, res = pcall(rf.InvokeServer, rf, bName, countArg, zonePart, relCF, anchored, targetCF, false)
+			local job = jobs[idx]
+			local ok, res = pcall(rf.InvokeServer, rf, job.bName, job.countArg, zonePart, job.relCF, job.anchored, job.targetCF, false)
 			if ok and res ~= false then
 				okCount += 1
 			else
@@ -555,7 +591,7 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotSurfaceCF, bou
 
 	while finishedCount < total and (autoBuildRunning or liveWorkers > 0) do
 		local now = os.clock()
-		if onItemDone and (now - lastUiClock) >= 0.1 then
+		if onItemDone and (now - lastUiClock) >= UI_UPDATE_INTERVAL then
 			lastUiClock = now
 			onItemDone(finishedCount, total)
 		end
@@ -574,13 +610,14 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotSurfaceCF, bou
 	return okCount, failCount
 end
 
--- Batch 3: Properties & Scaling (Skips Scaling When Size Already Matches)
+-- Batch 3: Properties & Scaling (High-Speed Bounded Concurrency)
 local function applyPropertiesBatch(entries, scaleTool, zone, plotSurfaceCF, boundsCenter, minY, sharedCache, statusLabel)
 	local total = #entries
 	if total == 0 then return end
 	local cache = sharedCache or buildCandidateCache(zone, statusLabel)
 	local scaleRF = scaleTool and scaleTool:FindFirstChild("RF")
 	local activeScale = 0
+	local lastUiClock = os.clock()
 
 	for idx, item in ipairs(entries) do
 		if not autoBuildRunning then break end
@@ -637,7 +674,9 @@ local function applyPropertiesBatch(entries, scaleTool, zone, plotSurfaceCF, bou
 		end
 
 		if idx % PROPERTY_YIELD_EVERY == 0 then
-			if statusLabel then
+			local now = os.clock()
+			if statusLabel and (now - lastUiClock) >= UI_UPDATE_INTERVAL then
+				lastUiClock = now
 				statusLabel.Text = string.format("Batch 3/4 Props: %d/%d", idx, total)
 			end
 			RunService.Heartbeat:Wait()
@@ -958,7 +997,7 @@ local function normalizeUniversalBuild(rawData)
 		if item then
 			autoId += 1
 			table.insert(normalized, item)
-			if #normalized % 2500 == 0 then
+			if #normalized % 5000 == 0 then
 				RunService.Heartbeat:Wait()
 			end
 		end
@@ -1530,7 +1569,7 @@ local function updatePreviewTransformsOnly(statusLabel)
 			local anchoredCF = getAnchoredCFrame(rec.item, currentPlotOriginCF, currentBoundsCenter, currentMinY)
 			rec.lastCF = applyPreviewTransformToObject(rec.obj, anchoredCF, rec.item.size, rec.entryColor, false, rec.lastCF)
 		end
-		if idx % 300 == 0 then
+		if idx % 600 == 0 then
 			RunService.Heartbeat:Wait()
 		end
 	end
@@ -1609,7 +1648,7 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 			lastCF = anchoredCF,
 		})
 
-		if i % 250 == 0 then
+		if i % 500 == 0 then
 			RunService.Heartbeat:Wait()
 		end
 	end
@@ -2448,9 +2487,6 @@ local function runAutoBuild()
 		else
 			table.insert(staticEntries, item)
 		end
-		if i % 4000 == 0 then
-			RunService.Heartbeat:Wait()
-		end
 	end
 
 	local blockCountCache = {}
@@ -2462,7 +2498,7 @@ local function runAutoBuild()
 	local function formatSpeed(doneCount)
 		local now = os.clock()
 		local dt = now - lastWindowClock
-		if dt >= 0.5 then
+		if dt >= 0.4 then
 			rollingRate = (doneCount - lastWindowDone) / dt
 			lastWindowClock = now
 			lastWindowDone = doneCount
