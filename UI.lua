@@ -1,13 +1,9 @@
---#region UI (KeliBuild Repurposed Leny-UI)
+--#region UI (KeliBuild Repurposed Leny-UI - Self-Contained Modules)
 local Players = cloneref(game:GetService("Players"))
 local RunService = cloneref(game:GetService("RunService"))
 local UserInputService = cloneref(game:GetService("UserInputService"))
 local HttpService = cloneref(game:GetService("HttpService"))
-local ReplicatedStorage = cloneref(game:GetService("ReplicatedStorage"))
 local TextService = cloneref(game:GetService("TextService"))
-
-local player = Players.LocalPlayer
-local blockData = player:WaitForChild("Data")
 
 if getgenv().PreviousUi then
 	if getgenv().OldConnections then
@@ -102,9 +98,892 @@ ensureFolder("CachedElements")
 ensureFolder("KeliBuild")
 
 local scriptData = {
-	["Navigation.lua"] = [[local Navigation={}Navigation.__index=Navigation;function getFileName(url)return url:match(".+/([^/]+)$")or url end;function loadModule(Module)local fileName=getFileName(Module)if not isfile("CachedElements/"..fileName)then local mod=request({Url=Module,Method="GET"}).Body;task.wait(.5);writefile("CachedElements/"..fileName,mod)end;return loadstring(readfile("CachedElements/"..fileName))()end;local Utility=loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/Utility.lua")local Popup=loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/Popup.lua")function Navigation.new(context:table)local self=setmetatable(context,Navigation)Utility:validateKeys(self,{"ScrollingFrame","Pages","Page","tweenTabOn","tweenTabsOff","animation","hoverOn"})return self end;function Navigation:enableFirstTab()self.tweenTabOn()self.Page.Visible=true end;function Navigation:selectTab()local function showPage()for _,page in ipairs(self.Pages:GetChildren())do if string.match(page.Name,"Page")and page.Visible then page.Visible=false end end;self.Page.Visible=true;self.animation()end;local function tweenTabs()for _,tab in ipairs(self.ScrollingFrame:GetChildren())do if string.match(tab.Name,"Tab")then self.tweenTabsOff(tab)end end;self.tweenTabOn()end;return function()if self.Page.Visible then return end;Popup:hidePopups(false,self.Popups)showPage()tweenTabs()end end;function Navigation:hoverEffect(boolean)return function()if self.Page.Visible then return end;if boolean then self.hoverOn()else self.hoverOff()end end end;return Navigation]],
-	["Popup.lua"] = [[local Popup={}Popup.__index=Popup;function getFileName(url)return url:match(".+/([^/]+)$")or url end;function loadModule(Module)local fileName=getFileName(Module)if not isfile("CachedElements/"..fileName)then local mod=request({Url=Module,Method="GET"}).Body;task.wait(.5);writefile("CachedElements/"..fileName,mod)end;return loadstring(readfile("CachedElements/"..fileName))()end;local UserInputService=game:GetService("UserInputService")local Utility=loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/Utility.lua")function Popup.new(context:table)local self=setmetatable(context,Popup)local absoluteSize;absoluteSize=self.ScrollingFrame:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()if self.Popup and self.Popup:FindFirstChild("Inner")then if self.ScrollingFrame.Right.Visible then self.Popup.Size=UDim2.fromOffset((self.ScrollingFrame.AbsoluteSize.X-7)*0.5,self.Popup.Inner.UIListLayout.AbsoluteContentSize.Y+self.SizePadding)else self.Popup.Size=UDim2.fromOffset((self.ScrollingFrame.AbsoluteSize.X-7)*0.75,self.Popup.Inner.UIListLayout.AbsoluteContentSize.Y+self.SizePadding)end else absoluteSize:Disconnect()end end)self.Popup.Inner.UIListLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(function()if self.ScrollingFrame.Right.Visible then self.Popup.Size=UDim2.fromOffset((self.ScrollingFrame.AbsoluteSize.X-7)*0.5,self.Popup.Inner.UIListLayout.AbsoluteContentSize.Y+self.SizePadding)else self.Popup.Size=UDim2.fromOffset((self.ScrollingFrame.AbsoluteSize.X-7)*0.75,self.Popup.Inner.UIListLayout.AbsoluteContentSize.Y+self.SizePadding)end end)self.Popup:GetPropertyChangedSignal("AbsolutePosition"):Connect(function()local relativePosY=(self.Popup.AbsolutePosition.Y-self.ScrollingFrame.AbsolutePosition.Y)/self.ScrollingFrame.AbsoluteWindowSize.Y;if relativePosY<0 or relativePosY>1 then self:showPopup(false,1,0.2)end end)self.Target:GetPropertyChangedSignal("AbsolutePosition"):Connect(function()self.Popup.Position=UDim2.fromOffset(self.Target.AbsolutePosition.X,self.Target.AbsolutePosition.Y+self.PositionPadding)end)return self end;function Popup:hidePopupOnClickingOutside()local inputBegan=UserInputService.InputEnded:Connect(function(input,gameProcessedEvent)local addDropdownPadding=0;for _,v in pairs(self.Popup:GetDescendants())do if v.Name=="List"and v.Size.Y.Offset>0 then addDropdownPadding=v.Size.Y.Offset end end;if not gameProcessedEvent and(input.UserInputType==Enum.UserInputType.MouseButton1)then local widthPercent=(input.Position.X-self.Popup.AbsolutePosition.X)/self.Popup.AbsoluteSize.X;local lengthPercent=(input.Position.Y-self.Popup.AbsolutePosition.Y)/(self.Popup.AbsoluteSize.Y+addDropdownPadding);if widthPercent<0 or widthPercent>1 or lengthPercent<0 or lengthPercent>1 then if not self.Library.dragging and not self.Library.sliderDragging and self.Popup.BackgroundTransparency==0 then self:showPopup(false,1,0.2)end end end end);local touchEnded=UserInputService.TouchEnded:Connect(function(input,gameProcessedEvent)local addDropdownPadding=0;for _,v in pairs(self.Popup:GetDescendants())do if v.Name=="List"and v.Size.Y.Offset>0 then addDropdownPadding=v.Size.Y.Offset end end;if not gameProcessedEvent then local widthPercent=(input.Position.X-self.Popup.AbsolutePosition.X)/self.Popup.AbsoluteSize.X;local lengthPercent=(input.Position.Y-self.Popup.AbsolutePosition.Y)/(self.Popup.AbsoluteSize.Y+addDropdownPadding);if widthPercent<0 or widthPercent>1 or lengthPercent<0 or lengthPercent>1 then if not self.Library.dragging and not self.Library.sliderDragging and self.Popup.BackgroundTransparency==0 then self:showPopup(false,1,0.2)end end end end);table.insert(self.Library.Connections,touchEnded);table.insert(self.Library.Connections,inputBegan)end;function Popup:togglePopup()return function()if self.Popup.BackgroundTransparency>=0.9 then if not self.isPicker then self:hidePopups(true)end;self:showPopup(true,0,0)else self:showPopup(false,1,0.2)end end end;function Popup:updateTransparentObjects(newTransparentObjects)self.TransparentObjects=Utility:getTransparentObjects(newTransparentObjects)end;function Popup:hidePopups(objectCheck:boolean,popups)popups=self.Popups or popups;for _,data in pairs(Utility:getTransparentObjects(popups))do if(not objectCheck)or(objectCheck and data~=self.Popup)then Utility:tween(data.object,{[data.property]=1},0.2):Play()end end;for _,popup in pairs(popups:GetChildren())do if(not objectCheck)or(objectCheck and popup~=self.Popup)then task.delay(0.2,function()popup.Visible=false end)end end end;function Popup:showPopup(boolean,transparency:number,delayTime:number)for _,data in pairs(self.TransparentObjects)do Utility:tween(data.object,{[data.property]=transparency},0.2):Play()end;for _,colorPicker in ipairs(self.Popup.Parent:GetChildren())do if colorPicker.Name=="ColorPicker"and colorPicker.Visible then Utility:tween(colorPicker,{BackgroundTransparency=1},0.2):Play();for _,data in ipairs(Utility:getTransparentObjects(colorPicker))do Utility:tween(data.object,{[data.property]=1},0.2):Play()end end end;if self.Inner then Utility:tween(self.Inner,{BackgroundTransparency=transparency},0.2):Play()end;Utility:tween(self.Popup,{BackgroundTransparency=transparency},0.2):Play();task.delay(delayTime,function()self.Popup.Visible=boolean end)end;return Popup]],
-	["Utility.lua"] = [[local Utility, TweenService, UserInputService = {}, game:GetService("TweenService"), game:GetService("UserInputService"); function Utility:tween(object, properties, duration, easingStyle, easingDirection) return TweenService:Create(object, TweenInfo.new(duration or 0.3, Enum.EasingStyle[easingStyle or "Circular"], Enum.EasingDirection[easingDirection or "Out"]), properties) end; function Utility:lookBeforeChildOfObject(indexFromLoop, object, specifiedObjectName) local Object = object:GetChildren()[indexFromLoop-1]; return Object and Object.Name == specifiedObjectName, Object end; function Utility:validateOptions(options, defaults) assert(type(options) == "table", "Expected options to be a table"); for key, value in pairs(defaults) do options[key] = options[key] or value.Default; assert(typeof(options[key]) == value.ExpectedType, "Expected '" .. key .. "' to be a " .. value.ExpectedType) end end; function Utility:validateContext(context) assert(type(context) == "table", "Expected context to be a table"); for key, tbl in pairs(context) do assert(typeof(tbl.Value) == tbl.ExpectedType, "Expected '" .. key .. "' to be a " .. tbl.ExpectedType); context[key] = tbl.Value end; return context end; function Utility:getTransparentObjects(objects) local TransparentObjects = {}; for _, object in ipairs(objects:GetDescendants()) do if object.Name ~= "CurrentValueLabel" and object.Name ~= "Checkmark" then local hasBackgroundTransparency, backgroundTransparencyValue = pcall(function() return object.BackgroundTransparency end); local hasTextTransparency, textTransparencyValue = pcall(function() return object.TextTransparency end); local hasImageTransparency, imageTransparencyValue = pcall(function() return object.ImageTransparency end); if hasBackgroundTransparency and backgroundTransparencyValue <= 0.1 then table.insert(TransparentObjects, {object = object, property = "BackgroundTransparency"}) end; if hasTextTransparency and textTransparencyValue <= 0.1 then table.insert(TransparentObjects, {object = object, property = "TextTransparency"}) end; if hasImageTransparency and imageTransparencyValue <= 0.1 then table.insert(TransparentObjects, {object = object, property = "ImageTransparency"}) end end end; return TransparentObjects end; function Utility:validateKeys(context, requiredKeys) for _, key in ipairs(requiredKeys) do assert(context[key], "Context." .. key .. " is nil") end end; local function dragging(library, ui, uiForResizing, callback) local dragging, dragStartPosition, currentUIPosition, currentUISizeForUIResizing; local eventNameToEnableDrag = "InputBegan"; local function update(input) input = typeof(dragStartPosition) == "Vector2" and Vector2.new(input.Position.X, input.Position.Y) or input.Position; callback(input - dragStartPosition, ui, currentUIPosition, currentUISizeForUIResizing) end; local function setInitialPositionsAndSize(initialDragStartPosition) dragging, library.dragging, dragStartPosition, currentUIPosition = true, true, initialDragStartPosition, ui.Position; if uiForResizing then currentUISizeForUIResizing = uiForResizing.Size end end; local enableDrag = function(input) if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then setInitialPositionsAndSize(input.Position) end end; if ui.ClassName == "TextButton" then eventNameToEnableDrag, enableDrag = "MouseButton1Down", function() setInitialPositionsAndSize(UserInputService:GetMouseLocation()) end end; table.insert(library.Connections, ui[eventNameToEnableDrag]:Connect(enableDrag)); table.insert(library.Connections, UserInputService.TouchMoved:Connect(function(input) if dragging then update(input) end end)); table.insert(library.Connections, UserInputService.InputChanged:Connect(function(input) if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then update(input) end end)); table.insert(library.Connections, UserInputService.InputEnded:Connect(function(input) if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then dragging, library.dragging = false, false end end)) end; function Utility:draggable(library, uiToEnableDrag) dragging(library, uiToEnableDrag, nil, function(delta, ui, currentUIPosition) self:tween(ui, {Position = UDim2.new(currentUIPosition.X.Scale, currentUIPosition.X.Offset + delta.X, currentUIPosition.Y.Scale, currentUIPosition.Y.Offset + delta.Y)}, 0.15):Play() end) end; function Utility:resizable(library, uiToEnableDrag, uiToResize) dragging(library, uiToEnableDrag, uiToResize, function(delta, ui, currentUIPosition, currentUISizeForUIResizing) self:tween(uiToResize, {Size = UDim2.fromOffset(currentUISizeForUIResizing.X.Offset + delta.X, currentUIPosition and (currentUISizeForUIResizing.Y.Offset + delta.Y) or currentUISizeForUIResizing.Y.Offset)}, 0.15):Play() end) end; return Utility]],
+	["Utility.lua"] = [[
+local Utility, TweenService, UserInputService = {}, game:GetService("TweenService"), game:GetService("UserInputService")
+
+function Utility:tween(object, properties, duration, easingStyle, easingDirection)
+	return TweenService:Create(
+		object,
+		TweenInfo.new(duration or 0.3, Enum.EasingStyle[easingStyle or "Circular"], Enum.EasingDirection[easingDirection or "Out"]),
+		properties
+	)
+end
+
+function Utility:lookBeforeChildOfObject(indexFromLoop, object, specifiedObjectName)
+	local Object = object:GetChildren()[indexFromLoop - 1]
+	return Object and Object.Name == specifiedObjectName, Object
+end
+
+function Utility:validateOptions(options, defaults)
+	assert(type(options) == "table", "Expected options to be a table")
+	for key, value in pairs(defaults) do
+		options[key] = options[key] or value.Default
+		assert(typeof(options[key]) == value.ExpectedType, "Expected '" .. key .. "' to be a " .. value.ExpectedType)
+	end
+end
+
+function Utility:validateContext(context)
+	assert(type(context) == "table", "Expected context to be a table")
+	for key, tbl in pairs(context) do
+		assert(typeof(tbl.Value) == tbl.ExpectedType, "Expected '" .. key .. "' to be a " .. tbl.ExpectedType)
+		context[key] = tbl.Value
+	end
+	return context
+end
+
+function Utility:getTransparentObjects(objects)
+	local TransparentObjects = {}
+	for _, object in ipairs(objects:GetDescendants()) do
+		if object.Name ~= "CurrentValueLabel" and object.Name ~= "Checkmark" then
+			local hasBg, bgVal = pcall(function() return object.BackgroundTransparency end)
+			local hasTxt, txtVal = pcall(function() return object.TextTransparency end)
+			local hasImg, imgVal = pcall(function() return object.ImageTransparency end)
+			if hasBg and bgVal <= 0.1 then
+				table.insert(TransparentObjects, { object = object, property = "BackgroundTransparency" })
+			end
+			if hasTxt and txtVal <= 0.1 then
+				table.insert(TransparentObjects, { object = object, property = "TextTransparency" })
+			end
+			if hasImg and imgVal <= 0.1 then
+				table.insert(TransparentObjects, { object = object, property = "ImageTransparency" })
+			end
+		end
+	end
+	return TransparentObjects
+end
+
+function Utility:validateKeys(context, requiredKeys)
+	for _, key in ipairs(requiredKeys) do
+		assert(context[key], "Context." .. key .. " is nil")
+	end
+end
+
+local function dragging(library, ui, uiForResizing, callback)
+	local draggingActive, dragStartPosition, currentUIPosition, currentUISizeForUIResizing
+	local eventNameToEnableDrag = "InputBegan"
+
+	local function update(input)
+		local pos = typeof(dragStartPosition) == "Vector2" and Vector2.new(input.Position.X, input.Position.Y) or input.Position
+		callback(pos - dragStartPosition, ui, currentUIPosition, currentUISizeForUIResizing)
+	end
+
+	local function setInitialPositionsAndSize(initialDragStartPosition)
+		draggingActive, library.dragging, dragStartPosition, currentUIPosition = true, true, initialDragStartPosition, ui.Position
+		if uiForResizing then
+			currentUISizeForUIResizing = uiForResizing.Size
+		end
+	end
+
+	local enableDrag = function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			setInitialPositionsAndSize(input.Position)
+		end
+	end
+
+	if ui.ClassName == "TextButton" then
+		eventNameToEnableDrag, enableDrag = "MouseButton1Down", function()
+			setInitialPositionsAndSize(UserInputService:GetMouseLocation())
+		end
+	end
+
+	table.insert(library.Connections, ui[eventNameToEnableDrag]:Connect(enableDrag))
+	table.insert(library.Connections, UserInputService.TouchMoved:Connect(function(input)
+		if draggingActive then
+			update(input)
+		end
+	end))
+	table.insert(library.Connections, UserInputService.InputChanged:Connect(function(input)
+		if draggingActive and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			update(input)
+		end
+	end))
+	table.insert(library.Connections, UserInputService.InputEnded:Connect(function(input)
+		if draggingActive and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			draggingActive, library.dragging = false, false
+		end
+	end))
+end
+
+function Utility:draggable(library, uiToEnableDrag)
+	dragging(library, uiToEnableDrag, nil, function(delta, ui, currentUIPosition)
+		self:tween(ui, {
+			Position = UDim2.new(currentUIPosition.X.Scale, currentUIPosition.X.Offset + delta.X, currentUIPosition.Y.Scale, currentUIPosition.Y.Offset + delta.Y),
+		}, 0.15):Play()
+	end)
+end
+
+function Utility:resizable(library, uiToEnableDrag, uiToResize)
+	dragging(library, uiToEnableDrag, uiToResize, function(delta, _, _, currentUISizeForUIResizing)
+		self:tween(uiToResize, {
+			Size = UDim2.fromOffset(math.max(320, currentUISizeForUIResizing.X.Offset + delta.X), math.max(240, currentUISizeForUIResizing.Y.Offset + delta.Y)),
+		}, 0.15):Play()
+	end)
+end
+
+return Utility
+]],
+
+	["Theme.lua"] = [[
+local Theme = {
+	PrimaryBackgroundColor = Color3.fromRGB(18, 19, 25),
+	SecondaryBackgroundColor = Color3.fromRGB(11, 12, 16),
+	TertiaryBackgroundColor = Color3.fromRGB(255, 255, 255),
+	TabBackgroundColor = Color3.fromRGB(36, 16, 22),
+	PrimaryTextColor = Color3.fromRGB(246, 247, 252),
+	SecondaryTextColor = Color3.fromRGB(158, 163, 178),
+	PrimaryColor = Color3.fromRGB(228, 28, 46),
+	ScrollingBarImageColor = Color3.fromRGB(228, 28, 46),
+	Line = Color3.fromRGB(42, 44, 56),
+}
+
+local ThemeObjects = {}
+for themeIndexName in pairs(Theme) do
+	ThemeObjects[themeIndexName] = {}
+end
+
+function Theme:registerToObjects(objects, elementType)
+	for _, data in ipairs(objects) do
+		if data.object and (data.object.Name == "Frame" or data.object.Name == "Line" or data.object.Name == "CurrentTabLabel" or data.object.Name == "SubTabs") then
+			for _, theme in pairs(data.theme) do
+				if Theme[theme] ~= nil then
+					pcall(function()
+						data.object[data.property] = Theme[theme]
+					end)
+				end
+			end
+		end
+	end
+
+	for _, data in ipairs(objects) do
+		if data.object then
+			for _, theme in pairs(data.theme) do
+				if ThemeObjects[theme] then
+					if data.circleOn then
+						table.insert(ThemeObjects[theme], { object = data.object, property = data.property, circleOn = data.circleOn })
+					else
+						table.insert(ThemeObjects[theme], { object = data.object, property = data.property })
+						if theme ~= "PrimaryColor" and (elementType ~= "Tab" or elementType ~= "SubTab") then
+							pcall(function()
+								data.object[data.property] = Theme[theme]
+							end)
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+function Theme:setTheme(themeName, color)
+	if not ThemeObjects[themeName] then return end
+	local tolerance = 0.01
+	local function getDifference(c1, c2)
+		return math.abs(c1.R - c2.R) + math.abs(c1.G - c2.G) + math.abs(c1.B - c2.B)
+	end
+
+	if (themeName == "SecondaryTextColor" and getDifference(color, Theme.PrimaryColor) <= tolerance)
+		or (themeName == "PrimaryColor" and getDifference(color, Theme.SecondaryTextColor) <= tolerance)
+		or (themeName == "SecondaryBackgroundColor" and getDifference(color, Theme.PrimaryBackgroundColor) <= tolerance)
+		or (themeName == "PrimaryBackgroundColor" and getDifference(color, Theme.SecondaryBackgroundColor) <= tolerance) then
+		return
+	end
+
+	for _, data in ipairs(ThemeObjects[themeName]) do
+		if data.object and data.object.Parent then
+			pcall(function()
+				if getDifference(data.object[data.property], Theme[themeName]) <= tolerance then
+					if not data.circleOn then
+						data.object[data.property] = color
+					end
+					if themeName == "TertiaryBackgroundColor" and data.circleOn then
+						data.object[data.property] = color
+					end
+				end
+			end)
+		end
+	end
+
+	Theme[themeName] = color
+end
+
+return Theme
+]],
+
+	["Popup.lua"] = [[
+local Popup = {}
+Popup.__index = Popup
+
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+
+local function tween(obj, props, dur)
+	return TweenService:Create(obj, TweenInfo.new(dur or 0.2, Enum.EasingStyle.Circular, Enum.EasingDirection.Out), props)
+end
+
+local function getTransparentObjects(objects)
+	local out = {}
+	for _, object in ipairs(objects:GetDescendants()) do
+		if object.Name ~= "CurrentValueLabel" and object.Name ~= "Checkmark" then
+			if pcall(function() return object.BackgroundTransparency end) and object.BackgroundTransparency <= 0.1 then
+				table.insert(out, { object = object, property = "BackgroundTransparency" })
+			end
+			if pcall(function() return object.TextTransparency end) and object.TextTransparency <= 0.1 then
+				table.insert(out, { object = object, property = "TextTransparency" })
+			end
+			if pcall(function() return object.ImageTransparency end) and object.ImageTransparency <= 0.1 then
+				table.insert(out, { object = object, property = "ImageTransparency" })
+			end
+		end
+	end
+	return out
+end
+
+function Popup.new(context)
+	local self = setmetatable(context, Popup)
+
+	local function resizePopup()
+		if self.Popup and self.Popup:FindFirstChild("Inner") and self.Popup.Inner:FindFirstChild("UIListLayout") then
+			local w = self.ScrollingFrame.Right.Visible
+				and ((self.ScrollingFrame.AbsoluteSize.X - 7) * 0.5)
+				or ((self.ScrollingFrame.AbsoluteSize.X - 7) * 0.75)
+			local h = self.Popup.Inner.UIListLayout.AbsoluteContentSize.Y + (self.SizePadding or 14)
+			self.Popup.Size = UDim2.fromOffset(math.max(120, w), math.max(40, h))
+		end
+	end
+
+	if self.ScrollingFrame then
+		table.insert(self.Library.Connections, self.ScrollingFrame:GetPropertyChangedSignal("AbsoluteSize"):Connect(resizePopup))
+	end
+	if self.Popup and self.Popup:FindFirstChild("Inner") and self.Popup.Inner:FindFirstChild("UIListLayout") then
+		table.insert(self.Library.Connections, self.Popup.Inner.UIListLayout:GetPropertyChangedSignal("AbsoluteContentSize"):Connect(resizePopup))
+	end
+	if self.Target then
+		table.insert(self.Library.Connections, self.Target:GetPropertyChangedSignal("AbsolutePosition"):Connect(function()
+			if self.Popup and self.Target then
+				self.Popup.Position = UDim2.fromOffset(self.Target.AbsolutePosition.X, self.Target.AbsolutePosition.Y + (self.PositionPadding or 25))
+			end
+		end))
+	end
+
+	return self
+end
+
+function Popup:hidePopupOnClickingOutside()
+	local function checkOutside(input, gameProcessedEvent)
+		if gameProcessedEvent then return end
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			if not self.Popup or not self.Popup.Visible then return end
+			local addDropdownPadding = 0
+			for _, v in pairs(self.Popup:GetDescendants()) do
+				if v.Name == "List" and v.Size.Y.Offset > 0 then
+					addDropdownPadding = v.Size.Y.Offset
+				end
+			end
+			local widthPercent = (input.Position.X - self.Popup.AbsolutePosition.X) / math.max(1, self.Popup.AbsoluteSize.X)
+			local lengthPercent = (input.Position.Y - self.Popup.AbsolutePosition.Y) / math.max(1, self.Popup.AbsoluteSize.Y + addDropdownPadding)
+			if widthPercent < 0 or widthPercent > 1 or lengthPercent < 0 or lengthPercent > 1 then
+				if not self.Library.dragging and not self.Library.sliderDragging and self.Popup.BackgroundTransparency <= 0.1 then
+					self:showPopup(false, 1, 0.2)
+				end
+			end
+		end
+	end
+
+	table.insert(self.Library.Connections, UserInputService.InputEnded:Connect(checkOutside))
+	table.insert(self.Library.Connections, UserInputService.TouchEnded:Connect(checkOutside))
+end
+
+function Popup:togglePopup()
+	return function()
+		if not self.Popup then return end
+		if self.Popup.BackgroundTransparency >= 0.9 or not self.Popup.Visible then
+			if not self.isPicker then
+				self:hidePopups(true)
+			end
+			self:showPopup(true, 0, 0)
+		else
+			self:showPopup(false, 1, 0.2)
+		end
+	end
+end
+
+function Popup:updateTransparentObjects(newTransparentObjects)
+	self.TransparentObjects = getTransparentObjects(newTransparentObjects)
+end
+
+function Popup:hidePopups(objectCheck, popups)
+	popups = self.Popups or popups
+	if not popups then return end
+	for _, data in pairs(getTransparentObjects(popups)) do
+		if (not objectCheck) or (objectCheck and data.object ~= self.Popup) then
+			tween(data.object, { [data.property] = 1 }, 0.2):Play()
+		end
+	end
+	for _, popup in pairs(popups:GetChildren()) do
+		if (not objectCheck) or (objectCheck and popup ~= self.Popup) then
+			task.delay(0.2, function()
+				if popup and popup.Parent then
+					popup.Visible = false
+				end
+			end)
+		end
+	end
+end
+
+function Popup:showPopup(boolean, transparency, delayTime)
+	if not self.Popup then return end
+	for _, data in ipairs(self.TransparentObjects or {}) do
+		if data.object and data.object.Parent then
+			tween(data.object, { [data.property] = transparency }, 0.2):Play()
+		end
+	end
+	if self.Inner then
+		tween(self.Inner, { BackgroundTransparency = transparency }, 0.2):Play()
+	end
+	tween(self.Popup, { BackgroundTransparency = transparency }, 0.2):Play()
+	task.delay(delayTime or 0, function()
+		if self.Popup and self.Popup.Parent then
+			self.Popup.Visible = boolean
+		end
+	end)
+end
+
+return Popup
+]],
+
+	["Navigation.lua"] = [[
+local Navigation = {}
+Navigation.__index = Navigation
+
+function Navigation.new(context)
+	local self = setmetatable(context, Navigation)
+	assert(self.ScrollingFrame and self.Pages and self.Page, "Navigation missing required context keys")
+	return self
+end
+
+function Navigation:enableFirstTab()
+	if self.tweenTabOn then self.tweenTabOn() end
+	self.Page.Visible = true
+end
+
+function Navigation:selectTab()
+	local function showPage()
+		for _, page in ipairs(self.Pages:GetChildren()) do
+			if string.match(page.Name, "Page") and page.Visible then
+				page.Visible = false
+			end
+		end
+		self.Page.Visible = true
+		if self.animation then self.animation() end
+	end
+
+	local function tweenTabs()
+		for _, tab in ipairs(self.ScrollingFrame:GetChildren()) do
+			if string.match(tab.Name, "Tab") and self.tweenTabsOff then
+				self.tweenTabsOff(tab)
+			end
+		end
+		if self.tweenTabOn then self.tweenTabOn() end
+	end
+
+	return function()
+		if self.Page.Visible then return end
+		showPage()
+		tweenTabs()
+	end
+end
+
+function Navigation:hoverEffect(boolean)
+	return function()
+		if self.Page.Visible then return end
+		if boolean then
+			if self.hoverOn then self.hoverOn() end
+		else
+			if self.hoverOff then self.hoverOff() end
+		end
+	end
+end
+
+return Navigation
+]],
+
+	["Toggle.lua"] = [[
+local Toggle = {}
+Toggle.__index = Toggle
+
+function Toggle.new(context)
+	local self = setmetatable(context, Toggle)
+	self.state = self.state or false
+	return self
+end
+
+function Toggle:switch()
+	return function()
+		self.state = not self.state
+		if self.state then
+			if self.switchOn then self.switchOn() end
+		else
+			if self.switchOff then self.switchOff() end
+		end
+		if self.callback then self.callback(self.state) end
+	end
+end
+
+function Toggle:updateState(options)
+	options = options or {}
+	self.state = not not options.state
+	if self.state then
+		if self.switchOn then self.switchOn() end
+	else
+		if self.switchOff then self.switchOff() end
+	end
+	if self.callback then self.callback(self.state) end
+end
+
+return Toggle
+]],
+
+	["Slider.lua"] = [[
+local Slider = {}
+Slider.__index = Slider
+
+local UserInputService = game:GetService("UserInputService")
+
+function Slider.new(context)
+	local self = setmetatable(context, Slider)
+	self.dragging = false
+	if self.autoSizeTextBox then self.autoSizeTextBox() end
+	if self.TextBox then
+		self.TextBox:GetPropertyChangedSignal("Text"):Connect(function()
+			if self.autoSizeTextBox then self.autoSizeTextBox() end
+		end)
+		self.TextBox.FocusLost:Connect(function()
+			local num = tonumber(self.TextBox.Text)
+			if num then
+				self:updateValue({ value = num })
+			end
+		end)
+	end
+	return self
+end
+
+function Slider:handleSlider()
+	local function round(number)
+		if not self.step or self.step == 0 then
+			return math.floor(number)
+		end
+		local mult = 10 ^ self.step
+		return math.round(number * mult) / mult
+	end
+
+	local function updateFromX(posX)
+		local min, max = self.min, self.max
+		local percent = math.clamp((posX - self.Line.AbsolutePosition.X) / math.max(1, self.Line.AbsoluteSize.X), 0, 1)
+		local value = round((percent * (max - min)) + min)
+		if self.showInfo then self.showInfo() end
+		self:updateValue({ value = value })
+	end
+
+	self.Line.TextButton.MouseButton1Down:Connect(function(input)
+		self.dragging = true
+		if self.Library then self.Library.sliderDragging = true end
+		updateFromX(input.Position.X)
+
+		local touchMoved = UserInputService.TouchMoved:Connect(function(tInput)
+			if self.dragging then updateFromX(tInput.Position.X) end
+		end)
+		local inputChanged = UserInputService.InputChanged:Connect(function(mInput)
+			if self.dragging and mInput.UserInputType == Enum.UserInputType.MouseMovement then
+				updateFromX(mInput.Position.X)
+			end
+		end)
+		local touchEnded
+		touchEnded = UserInputService.TouchEnded:Connect(function()
+			self.dragging = false
+			if self.Library then self.Library.sliderDragging = false end
+			if self.dontShowInfo then self.dontShowInfo() end
+			touchMoved:Disconnect()
+			touchEnded:Disconnect()
+		end)
+		local inputEnded
+		inputEnded = UserInputService.InputEnded:Connect(function(eInput)
+			if eInput.UserInputType == Enum.UserInputType.MouseButton1 then
+				self.dragging = false
+				if self.Library then self.Library.sliderDragging = false end
+				if self.dontShowInfo then self.dontShowInfo() end
+				inputChanged:Disconnect()
+				inputEnded:Disconnect()
+			end
+		end)
+
+		if self.Connections then
+			table.insert(self.Connections, touchMoved)
+			table.insert(self.Connections, touchEnded)
+			table.insert(self.Connections, inputChanged)
+			table.insert(self.Connections, inputEnded)
+		end
+	end)
+
+	self:updateValue({ value = self.value })
+end
+
+function Slider:updateValue(options)
+	options = options or {}
+	local newValue = options.value
+	if typeof(newValue) ~= "number" then newValue = self.min end
+	if newValue > self.max or newValue < self.min then
+		newValue = math.clamp(newValue, self.min, self.max)
+	end
+	local span = math.max(1e-6, self.max - self.min)
+	local percent = (newValue - self.min) / span
+	if self.updateFill then self.updateFill(percent) end
+	self.value = newValue
+	if self.callback then self.callback(newValue) end
+	if self.CurrentValueLabel then self.CurrentValueLabel.Text = tostring(newValue) end
+	if self.TextBox then self.TextBox.Text = tostring(newValue) end
+end
+
+return Slider
+]],
+
+	["TextBox.lua"] = [[
+local TextBox = {}
+TextBox.__index = TextBox
+
+function TextBox.new(context)
+	return setmetatable(context, TextBox)
+end
+
+function TextBox:handleTextBox()
+	if self.autoSizeTextBox then self.autoSizeTextBox() end
+	self.TextBox:GetPropertyChangedSignal("Text"):Connect(function()
+		if self.autoSizeTextBox then self.autoSizeTextBox() end
+	end)
+	self.TextBox.FocusLost:Connect(function(enterPressed)
+		if self.callback then
+			self.callback(self.TextBox.Text, enterPressed)
+		end
+	end)
+end
+
+return TextBox
+]],
+
+	["Keybind.lua"] = [[
+local Keybind = {}
+Keybind.__index = Keybind
+
+local UserInputService = game:GetService("UserInputService")
+
+function Keybind.new(context)
+	local self = setmetatable(context, Keybind)
+	self.onHeldDebounce = false
+	if self.autoSizeBackground then self.autoSizeBackground() end
+	if self.TextButton then
+		self.TextButton:GetPropertyChangedSignal("Text"):Connect(function()
+			if self.autoSizeBackground then self.autoSizeBackground() end
+		end)
+	end
+	return self
+end
+
+function Keybind:handleKeybind()
+	local changingBind = false
+	self.TextButton.MouseButton1Down:Connect(function()
+		changingBind = true
+		if self.Library then self.Library.processedEvent = true end
+		if self.Exclusions then
+			for i, keyCode in ipairs(self.Exclusions) do
+				if self.TextButton.Text == keyCode then
+					table.remove(self.Exclusions, i)
+				end
+			end
+		end
+		self.TextButton.Text = "Changing..."
+	end)
+
+	local inputBegan = UserInputService.InputBegan:Connect(function(input, gameProcessedEvent)
+		if gameProcessedEvent or input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+		if changingBind then
+			if not self.Exclusions or not table.find(self.Exclusions, input.KeyCode.Name) then
+				self.TextButton.Text = input.KeyCode.Name
+				if self.Exclusions then table.insert(self.Exclusions, input.KeyCode.Name) end
+				changingBind = false
+				if self.Library then self.Library.processedEvent = false end
+			end
+			return
+		end
+		if input.KeyCode.Name == self.TextButton.Text and not (self.Library and self.Library.processedEvent) then
+			if self.onHeld then
+				self.onHeldDebounce = true
+				while self.onHeldDebounce do
+					if self.callback then self.callback(input.KeyCode.Name) end
+					task.wait()
+				end
+			else
+				if self.callback then self.callback(input.KeyCode.Name) end
+			end
+		end
+	end)
+
+	local inputEnded = UserInputService.InputEnded:Connect(function(input, gameProcessedEvent)
+		if not gameProcessedEvent and input.UserInputType == Enum.UserInputType.Keyboard and self.onHeld and input.KeyCode.Name == self.TextButton.Text then
+			self.onHeldDebounce = false
+		end
+	end)
+
+	if self.Connections then
+		table.insert(self.Connections, inputBegan)
+		table.insert(self.Connections, inputEnded)
+	end
+end
+
+function Keybind:updateKeybind(options)
+	options = options or {}
+	local bind = options.bind or "None"
+	self.onHeld = options.onHeld or false
+	if not self.Exclusions or not table.find(self.Exclusions, bind) then
+		self.TextButton.Text = bind
+		if self.Exclusions and bind ~= "None" then
+			table.insert(self.Exclusions, bind)
+		end
+	else
+		self.TextButton.Text = "None"
+	end
+end
+
+return Keybind
+]],
+
+	["Dropdown.lua"] = [[
+local Dropdown = {}
+Dropdown.__index = Dropdown
+
+function Dropdown.new(context)
+	local self = setmetatable(context, Dropdown)
+	self.value = self.default
+	self.multipleTable = {}
+	return self
+end
+
+function Dropdown:handleDropdown()
+	local function updateValue(newValue)
+		self.value = newValue
+		if self.callback then self.callback(self.value) end
+		self.TextButton.Text = (typeof(newValue) == "table" and self.multiple)
+			and (#self.multipleTable > 0 and table.concat(newValue, ", ") or "None")
+			or tostring(newValue)
+	end
+
+	local function setDefault(dropButton, value)
+		if type(self.default) == "table" and table.find(self.default, value) then
+			if self.tweenDropButtonOn then self.tweenDropButtonOn(dropButton) end
+			if not self.multiple then
+				updateValue(value)
+			else
+				table.insert(self.multipleTable, value)
+				updateValue(self.multipleTable)
+			end
+		elseif not self.multiple and self.default == value then
+			if self.tweenDropButtonOn then self.tweenDropButtonOn(dropButton) end
+			updateValue(value)
+		end
+	end
+
+	local function choose(dropButton, value)
+		return function()
+			if not self.multiple then
+				for _, button in ipairs(self.DropButtons:GetChildren()) do
+					if button.Name == "DropButton" and button:FindFirstChild("TextButton") and self.tweenDropButtonOff then
+						self.tweenDropButtonOff(button.TextButton)
+					end
+				end
+				if self.tweenDropButtonOn then self.tweenDropButtonOn(dropButton) end
+				updateValue(value)
+			else
+				local idx = table.find(self.multipleTable, value)
+				if not idx then
+					if self.tweenDropButtonOn then self.tweenDropButtonOn(dropButton) end
+					table.insert(self.multipleTable, value)
+				else
+					if self.tweenDropButtonOff then self.tweenDropButtonOff(dropButton) end
+					table.remove(self.multipleTable, idx)
+				end
+				updateValue(self.multipleTable)
+			end
+		end
+	end
+
+	for _, value in ipairs(self.list or {}) do
+		local dropButton = self.createDropButton(value)
+		setDefault(dropButton, value)
+		dropButton.MouseButton1Down:Connect(choose(dropButton, value))
+	end
+end
+
+function Dropdown:updateList(options)
+	options = options or {}
+	for _, button in ipairs(self.DropButtons:GetChildren()) do
+		if button.Name == "DropButton" then
+			button:Destroy()
+		end
+	end
+	self.list = options.list or {}
+	self.default = options.default or {}
+	self.multipleTable = {}
+	self:handleDropdown()
+end
+
+function Dropdown:getValue()
+	return self.value
+end
+
+return Dropdown
+]],
+
+	["ColorPicker.lua"] = [[
+local ColorPicker = {}
+ColorPicker.__index = ColorPicker
+
+local UserInputService = game:GetService("UserInputService")
+
+function ColorPicker.new(context)
+	local self = setmetatable(context, ColorPicker)
+	self.sliderDragging = false
+	self.hsvDragging = false
+	self.H = 0
+	self.S = 1
+	self.V = 1
+	return self
+end
+
+function ColorPicker:updateAssetsColors()
+	local col = Color3.fromHSV(self.H, self.S, self.V)
+	if self.HSV then self.HSV.BackgroundColor3 = Color3.fromHSV(self.H, 1, 1) end
+	if self.Submit and self.Submit:FindFirstChild("Background") then
+		self.Submit.Background.BackgroundColor3 = col
+	end
+	if self.Hex then self.Hex.Text = col:ToHex() end
+	if self.RGB then
+		self.RGB.Text = string.format("%d, %d, %d", math.floor(col.R * 255 + 0.5), math.floor(col.G * 255 + 0.5), math.floor(col.B * 255 + 0.5))
+	end
+end
+
+function ColorPicker:updateDragPositions()
+	if self.Slider and self.Slider:FindFirstChild("Drag") then
+		self.Slider.Drag.Position = UDim2.new(self.H, 0, 0.5, 0)
+	end
+	if self.HSV and self.HSV:FindFirstChild("Drag") then
+		self.HSV.Drag.Position = UDim2.new(self.S, 0, 1 - self.V, 0)
+	end
+end
+
+function ColorPicker:handleColorPicker()
+	self:updateColor({ color = self.color or Color3.fromRGB(228, 28, 46) })
+
+	local function updateHue(posX)
+		local pct = math.clamp((posX - self.Slider.AbsolutePosition.X) / math.max(1, self.Slider.AbsoluteSize.X), 0, 1)
+		self.H = pct
+		if self.Slider:FindFirstChild("Drag") then
+			self.Slider.Drag.Position = UDim2.new(pct, 0, 0.5, 0)
+		end
+		self:updateAssetsColors()
+	end
+
+	local function updateSV(posX, posY)
+		local pctX = math.clamp((posX - self.HSV.AbsolutePosition.X) / math.max(1, self.HSV.AbsoluteSize.X), 0, 1)
+		local pctY = math.clamp((posY - self.HSV.AbsolutePosition.Y) / math.max(1, self.HSV.AbsoluteSize.Y), 0, 1)
+		self.S = pctX
+		self.V = 1 - pctY
+		self:updateAssetsColors()
+		self:updateDragPositions()
+	end
+
+	if self.Slider and self.Slider:FindFirstChild("TextButton") then
+		self.Slider.TextButton.MouseButton1Down:Connect(function(input)
+			self.sliderDragging = true
+			updateHue(input.Position.X)
+		end)
+	end
+
+	if self.HSV and self.HSV:FindFirstChild("TextButton") then
+		self.HSV.TextButton.MouseButton1Down:Connect(function(input)
+			self.hsvDragging = true
+			updateSV(input.Position.X, input.Position.Y)
+		end)
+	end
+
+	local inputChanged = UserInputService.InputChanged:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+			if self.sliderDragging then
+				updateHue(input.Position.X)
+			elseif self.hsvDragging then
+				updateSV(input.Position.X, input.Position.Y)
+			end
+		end
+	end)
+
+	local inputEnded = UserInputService.InputEnded:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+			self.sliderDragging = false
+			self.hsvDragging = false
+		end
+	end)
+
+	if self.Connections then
+		table.insert(self.Connections, inputChanged)
+		table.insert(self.Connections, inputEnded)
+	end
+
+	if self.Hex then
+		self.Hex.FocusLost:Connect(function()
+			local clean = self.Hex.Text:gsub("^#", "")
+			if string.match(clean, "^%x%x%x%x%x%x$") then
+				self.H, self.S, self.V = Color3.fromHex(clean):ToHSV()
+			end
+			self:updateAssetsColors()
+			self:updateDragPositions()
+		end)
+	end
+
+	if self.RGB then
+		self.RGB.FocusLost:Connect(function()
+			local r, g, b = string.match(self.RGB.Text, "^%s*(%d+)%s*,%s*(%d+)%s*,%s*(%d+)%s*$")
+			if r and g and b then
+				r, g, b = math.clamp(tonumber(r), 0, 255), math.clamp(tonumber(g), 0, 255), math.clamp(tonumber(b), 0, 255)
+				self.H, self.S, self.V = Color3.fromRGB(r, g, b):ToHSV()
+			end
+			self:updateAssetsColors()
+			self:updateDragPositions()
+		end)
+	end
+
+	if self.Submit and self.Submit:FindFirstChild("TextLabel") and self.Submit.TextLabel:FindFirstChild("TextButton") then
+		self.Submit.TextLabel.TextButton.MouseButton1Down:Connect(function()
+			local finalCol = Color3.fromHSV(self.H, self.S, self.V)
+			self.color = finalCol
+			if self.Background then self.Background.BackgroundColor3 = finalCol end
+			if self.submitAnimation then self.submitAnimation() end
+			if self.callback then self.callback(finalCol) end
+		end)
+		if self.hoveringOn then self.Submit.TextLabel.MouseEnter:Connect(self.hoveringOn) end
+		if self.hoveringOff then self.Submit.TextLabel.MouseLeave:Connect(self.hoveringOff) end
+	end
+end
+
+function ColorPicker:updateColor(options)
+	options = options or {}
+	local col = options.color or Color3.fromRGB(228, 28, 46)
+	self.color = col
+	self.H, self.S, self.V = col:ToHSV()
+	self:updateAssetsColors()
+	self:updateDragPositions()
+	if self.Background then self.Background.BackgroundColor3 = col end
+	if self.callback then self.callback(col) end
+end
+
+return ColorPicker
+]],
 }
 
 if typeof(writefile) == "function" then
@@ -123,29 +1002,39 @@ local function loadModule(moduleUrl)
 	local fileName = getFileName(moduleUrl)
 	local localPath = "CachedElements/" .. fileName
 
-	if typeof(isfile) == "function" and typeof(readfile) == "function" then
-		if not isfile(localPath) and typeof(request) == "function" then
-			local res = request({ Url = moduleUrl, Method = "GET" })
-			if res and res.Body and typeof(writefile) == "function" then
-				task.wait(0.25)
-				pcall(writefile, localPath, res.Body)
+	if scriptData[fileName] then
+		local fn = loadstring(scriptData[fileName])
+		if fn then
+			local ok, mod = pcall(fn)
+			if ok and mod ~= nil then
+				return mod
 			end
 		end
-		if isfile(localPath) then
-			local raw = readfile(localPath)
-			local fn = loadstring(raw)
-			if fn then
-				return fn()
+	end
+
+	if typeof(isfile) == "function" and typeof(readfile) == "function" and isfile(localPath) then
+		local raw = readfile(localPath)
+		local fn = loadstring(raw)
+		if fn then
+			local ok, mod = pcall(fn)
+			if ok and mod ~= nil then
+				return mod
 			end
 		end
 	end
 
 	if typeof(request) == "function" then
 		local res = request({ Url = moduleUrl, Method = "GET" })
-		if res and res.Body then
+		if res and res.Body and not res.Body:match("^%s*404:") then
+			if typeof(writefile) == "function" then
+				pcall(writefile, localPath, res.Body)
+			end
 			local fn = loadstring(res.Body)
 			if fn then
-				return fn()
+				local ok, mod = pcall(fn)
+				if ok and mod ~= nil then
+					return mod
+				end
 			end
 		end
 	end
@@ -155,30 +1044,18 @@ end
 
 local Assets = ScreenGui.Assets
 local Modules = {
-	Dropdown = loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/Dropdown.lua"),
-	Toggle = loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/Toggle.lua"),
-	Popup = loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/Popup.lua"),
-	Slider = loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/Slider.lua"),
-	Keybind = loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/Keybind.lua"),
-	TextBox = loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/TextBox.lua"),
-	Navigation = loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/Navigation.lua"),
-	ColorPicker = loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/ColorPicker.lua"),
+	Dropdown = loadModule("Dropdown.lua"),
+	Toggle = loadModule("Toggle.lua"),
+	Popup = loadModule("Popup.lua"),
+	Slider = loadModule("Slider.lua"),
+	Keybind = loadModule("Keybind.lua"),
+	TextBox = loadModule("TextBox.lua"),
+	Navigation = loadModule("Navigation.lua"),
+	ColorPicker = loadModule("ColorPicker.lua"),
 }
 
-local Utility = loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/Utility.lua")
-local Theme = loadModule("https://raw.githubusercontent.com/tip52/Leny-UI/refs/heads/main/Modules/Theme.lua")
-
--- Redline-inspired defaults for KeliBuild
-Theme.PrimaryBackgroundColor = Color3.fromRGB(18, 19, 25)
-Theme.SecondaryBackgroundColor = Color3.fromRGB(11, 12, 16)
-Theme.TertiaryBackgroundColor = Color3.fromRGB(255, 255, 255)
-Theme.TabBackgroundColor = Color3.fromRGB(36, 16, 22)
-Theme.PrimaryTextColor = Color3.fromRGB(246, 247, 252)
-Theme.SecondaryTextColor = Color3.fromRGB(158, 163, 178)
-Theme.PrimaryColor = Color3.fromRGB(228, 28, 46)
-Theme.ScrollingBarImageColor = Color3.fromRGB(228, 28, 46)
-Theme.Line = Color3.fromRGB(42, 44, 56)
-
+local Utility = loadModule("Utility.lua")
+local Theme = loadModule("Theme.lua")
 Library.Theme = Theme
 
 local Popups = ScreenGui.Popups
@@ -194,7 +1071,6 @@ local Resize = Filler.Resize
 local Line = Filler.Line
 local Title = Tabs.Frame.Title
 
--- Tab resizing stuff (fixed touchMoved input parameter)
 local tabResizing = false
 Resize.MouseButton1Down:Connect(function()
 	tabResizing = true
@@ -234,7 +1110,6 @@ Resize.InputEnded:Connect(function(input)
 	end
 end)
 
--- Responsive / mobile section layout
 Glow:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
 	local isNarrow = Glow.AbsoluteSize.X <= 660
 	for _, data in ipairs(Library.SectionFolder.Right) do
@@ -328,29 +1203,17 @@ function Library:createAddons(text, imageButton, scrollingFrame, additionalAddon
 	Popup:hidePopupOnClickingOutside()
 
 	local DefaultAddons = {
-		createToggle = function(_, opts)
-			Library:createToggle(opts, Addon.Inner, scrollingFrame)
-		end,
-		createSlider = function(_, opts)
-			Library:createSlider(opts, Addon.Inner, scrollingFrame)
-		end,
+		createToggle = function(_, opts) Library:createToggle(opts, Addon.Inner, scrollingFrame) end,
+		createSlider = function(_, opts) Library:createSlider(opts, Addon.Inner, scrollingFrame) end,
 		createDropdown = function(_, opts)
 			opts = opts or {}
 			opts.default = opts.default or {}
 			Library:createDropdown(opts, Addon.Inner, scrollingFrame)
 		end,
-		createPicker = function(_, opts)
-			Library:createPicker(opts, Addon.Inner, scrollingFrame, true)
-		end,
-		createKeybind = function(_, opts)
-			Library:createKeybind(opts, Addon.Inner, scrollingFrame)
-		end,
-		createButton = function(_, opts)
-			Library:createButton(opts, Addon.Inner, scrollingFrame)
-		end,
-		createTextBox = function(_, opts)
-			Library:createTextBox(opts, Addon.Inner, scrollingFrame)
-		end,
+		createPicker = function(_, opts) Library:createPicker(opts, Addon.Inner, scrollingFrame, true) end,
+		createKeybind = function(_, opts) Library:createKeybind(opts, Addon.Inner, scrollingFrame) end,
+		createButton = function(_, opts) Library:createButton(opts, Addon.Inner, scrollingFrame) end,
+		createTextBox = function(_, opts) Library:createTextBox(opts, Addon.Inner, scrollingFrame) end,
 	}
 
 	for key, value in pairs(additionalAddons or {}) do
@@ -515,7 +1378,6 @@ function Library:createTab(options)
 	})
 
 	local Navigation = Modules.Navigation.new(Context)
-
 	if not self.firstTabDebounce then
 		Navigation:enableFirstTab()
 		self.firstTabDebounce = true
@@ -747,12 +1609,8 @@ function Library:createToggle(options, parent, scrollingFrame)
 	})
 
 	local api = {
-		getState = function()
-			return Context.state
-		end,
-		updateState = function(_, opts)
-			ToggleObj:updateState(opts)
-		end,
+		getState = function() return Context.state end,
+		updateState = function(_, opts) ToggleObj:updateState(opts) end,
 	}
 
 	shared.Flags.Toggle[options.text] = api
@@ -816,12 +1674,8 @@ function Library:createSlider(options, parent, scrollingFrame)
 		updateFill = { Value = function(sizeX)
 			Utility:tween(Fill, { Size = UDim2.fromScale(sizeX, 1) }, 0.2):Play()
 		end, ExpectedType = "function" },
-		showInfo = { Value = function()
-			tweenSliderInfoAssets(0)
-		end, ExpectedType = "function" },
-		dontShowInfo = { Value = function()
-			tweenSliderInfoAssets(1)
-		end, ExpectedType = "function" },
+		showInfo = { Value = function() tweenSliderInfoAssets(0) end, ExpectedType = "function" },
+		dontShowInfo = { Value = function() tweenSliderInfoAssets(1) end, ExpectedType = "function" },
 	})
 
 	local SliderObj = Modules.Slider.new(Context)
@@ -846,12 +1700,8 @@ function Library:createSlider(options, parent, scrollingFrame)
 	CurrentValueLabel.BackgroundColor3 = Theme.PrimaryColor
 
 	local api = {
-		getValue = function()
-			return Context.value
-		end,
-		updateValue = function(_, opts)
-			SliderObj:updateValue(opts)
-		end,
+		getValue = function() return Context.value end,
+		updateValue = function(_, opts) SliderObj:updateValue(opts) end,
 	}
 
 	shared.Flags.Slider[options.text] = api
@@ -954,12 +1804,8 @@ function Library:createPicker(options, parent, scrollingFrame, isPickerBoolean)
 	ColorPickerObj:handleColorPicker()
 
 	local api = {
-		getColor = function()
-			return ColorPickerContext.color
-		end,
-		updateColor = function(_, opts)
-			ColorPickerObj:updateColor(opts)
-		end,
+		getColor = function() return ColorPickerContext.color end,
+		updateColor = function(_, opts) ColorPickerObj:updateColor(opts) end,
 	}
 
 	shared.Flags.ColorPicker[options.text] = api
@@ -1023,9 +1869,7 @@ function Library:createDropdown(options, parent, scrollingFrame)
 			end
 
 			for _, object in ipairs(scrollingFrame:GetDescendants()) do
-				if object.Name == "Section" then
-					object.ZIndex = 1
-				end
+				if object.Name == "Section" then object.ZIndex = 1 end
 				if object.Name == "List" and object ~= List then
 					object.Parent.ZIndex = 1
 					Utility:tween(object, { Size = UDim2.new(1, 0, 0, 0) }, 0.2):Play()
@@ -1040,9 +1884,7 @@ function Library:createDropdown(options, parent, scrollingFrame)
 			end
 
 			Dropdown.ZIndex = 2
-			if self.Section then
-				self.Section.Parent.ZIndex = 2
-			end
+			if self.Section then self.Section.Parent.ZIndex = 2 end
 
 			Utility:tween(List, { Size = UDim2.new(1, 0, 0, clampedH) }, 0.2):Play()
 			table.insert(Library.DropdownSizes, { object = Dropdown, size = UDim2.new(0, 0, 0, clampedH) })
@@ -1093,12 +1935,8 @@ function Library:createDropdown(options, parent, scrollingFrame)
 		createDropButton = { Value = createDropButton, ExpectedType = "function" },
 		ScrollingFrame = { Value = scrollingFrame, ExpectedType = "Instance" },
 		multiple = { Value = options.multiple, ExpectedType = "boolean" },
-		tweenDropButtonOn = { Value = function(dropButton)
-			tweenDropButton(dropButton, Theme.PrimaryColor, 0)
-		end, ExpectedType = "function" },
-		tweenDropButtonOff = { Value = function(dropButton)
-			tweenDropButton(dropButton, Theme.SecondaryBackgroundColor, 1)
-		end, ExpectedType = "function" },
+		tweenDropButtonOn = { Value = function(dropButton) tweenDropButton(dropButton, Theme.PrimaryColor, 0) end, ExpectedType = "function" },
+		tweenDropButtonOff = { Value = function(dropButton) tweenDropButton(dropButton, Theme.SecondaryBackgroundColor, 1) end, ExpectedType = "function" },
 	})
 
 	TextButton.MouseButton1Down:Connect(toggleList)
@@ -1133,15 +1971,9 @@ function Library:createDropdown(options, parent, scrollingFrame)
 	Search.BackgroundColor3 = Theme.SecondaryBackgroundColor
 
 	local api = {
-		getList = function()
-			return Context.list
-		end,
-		getValue = function()
-			return DropdownObj:getValue()
-		end,
-		updateList = function(_, opts)
-			DropdownObj:updateList(opts)
-		end,
+		getList = function() return Context.list end,
+		getValue = function() return DropdownObj:getValue() end,
+		updateList = function(_, opts) DropdownObj:updateList(opts) end,
 	}
 
 	shared.Flags.Dropdown[options.text] = api
@@ -1239,12 +2071,8 @@ function Library:createKeybind(options, parent, scrollingFrame)
 	})
 
 	local api = {
-		getKeybind = function()
-			return TextButton.Text
-		end,
-		updateKeybind = function(_, opts)
-			KeybindObj:updateKeybind(opts)
-		end,
+		getKeybind = function() return TextButton.Text end,
+		updateKeybind = function(_, opts) KeybindObj:updateKeybind(opts) end,
 	}
 
 	shared.Flags.Keybind[options.text] = api
@@ -1335,9 +2163,7 @@ function Library:createTextBox(options, parent, scrollingFrame)
 	})
 
 	local api = {
-		getText = function()
-			return Box.Text
-		end,
+		getText = function() return Box.Text end,
 		updateText = function(_, opts)
 			Box.Text = (opts and opts.text) or ""
 			Context.callback(Box.Text)
