@@ -11,10 +11,10 @@ local camera = workspace.CurrentCamera
 local blockData = player:WaitForChild("Data")
 
 -- Tuning (Zero artificial delays)
-local MAX_CONCURRENT_PLACE = 28
+local WORKER_COUNT = 28
 local MAX_CONCURRENT_SCALE = 28
-local PROPERTY_YIELD_EVERY = 300
-local CACHE_YIELD_EVERY = 500
+local PROPERTY_YIELD_EVERY = 350
+local CACHE_YIELD_EVERY = 600
 local GRID_CELL_SIZE = 10
 
 -- State
@@ -257,7 +257,7 @@ local function computeEntryCenter(entries)
 		if pos.X > maxX then maxX = pos.X end
 		if pos.Y > maxY then maxY = pos.Y end
 		if pos.Z > maxZ then maxZ = pos.Z end
-		if i % 2500 == 0 then
+		if i % 3000 == 0 then
 			RunService.Heartbeat:Wait()
 		end
 	end
@@ -406,7 +406,7 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 	return bestObj
 end
 
--- Fast Sliding-Window Concurrent Batch Runner (No Artificial Delays)
+-- Persistent Worker Pool Batch Runner (No Artificial Delays, Minimal Allocation)
 local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache, onItemDone)
 	local total = #items
 	if total == 0 then return 0, 0 end
@@ -415,65 +415,57 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 		return 0, total
 	end
 
+	-- Pre-cache owned counts once before starting workers
+	for _, item in ipairs(items) do
+		local bName = item.block
+		if blockCountCache[bName] == nil then
+			blockCountCache[bName] = getBlockCount(bName)
+		end
+	end
+
 	local zoneCF = zonePart.CFrame
 	local nextIndex = 1
-	local activeWorkers = 0
+	local liveWorkers = 0
 	local finishedCount = 0
 	local okCount = 0
 	local failCount = 0
 	local lastUiClock = 0
 
-	local function spawnNext()
-		if not autoBuildRunning or nextIndex > total then
-			return
-		end
+	local function workerLoop()
+		liveWorkers += 1
+		while autoBuildRunning do
+			local idx = nextIndex
+			if idx > total then
+				break
+			end
+			nextIndex = idx + 1
 
-		local item = items[nextIndex]
-		nextIndex += 1
-		activeWorkers += 1
+			local item = items[idx]
+			local bName = item.block
+			local ownedCount = blockCountCache[bName] or 1
+			local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
+			local relCF = zoneCF:ToObjectSpace(targetCF)
+			local countArg = ownedCount > 0 and ownedCount or 1
+			local anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true
 
-		local bName = item.block
-		local ownedCount = blockCountCache[bName]
-		if ownedCount == nil then
-			ownedCount = getBlockCount(bName)
-			blockCountCache[bName] = ownedCount
-		end
-
-		local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
-		local relCF = zoneCF:ToObjectSpace(targetCF)
-		local countArg = ownedCount > 0 and ownedCount or 1
-		local anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true
-
-		task.spawn(function()
-			local ok, res = pcall(function()
-				return rf:InvokeServer(
-					bName,
-					countArg,
-					zonePart,
-					relCF,
-					anchored,
-					targetCF,
-					false
-				)
-			end)
+			local ok, res = pcall(rf.InvokeServer, rf, bName, countArg, zonePart, relCF, anchored, targetCF, false)
 			if ok and res ~= false then
 				okCount += 1
 			else
 				failCount += 1
 			end
 			finishedCount += 1
-			activeWorkers -= 1
-			spawnNext()
-		end)
+		end
+		liveWorkers -= 1
 	end
 
-	local initialCount = math.min(MAX_CONCURRENT_PLACE, total)
-	for _ = 1, initialCount do
+	local poolSize = math.min(WORKER_COUNT, total)
+	for _ = 1, poolSize do
 		if not autoBuildRunning then break end
-		spawnNext()
+		task.spawn(workerLoop)
 	end
 
-	while finishedCount < total and (autoBuildRunning or activeWorkers > 0) do
+	while finishedCount < total and (autoBuildRunning or liveWorkers > 0) do
 		local now = os.clock()
 		if onItemDone and (now - lastUiClock) >= 0.1 then
 			lastUiClock = now
@@ -494,7 +486,7 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 	return okCount, failCount
 end
 
--- Batch 3: Properties & Scaling
+-- Batch 3: Properties & Scaling (Skips Scaling When Size Already Matches)
 local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
 	local total = #entries
 	if total == 0 then return end
@@ -512,16 +504,14 @@ local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boun
 			local props = item.props
 
 			if typeof(item.size) == "Vector3" and scaleRF then
-				if not part or (part.Size - item.size).Magnitude > 0.001 then
+				if not part or (part.Size - item.size).Magnitude > 0.01 then
 					while activeScale >= MAX_CONCURRENT_SCALE and autoBuildRunning do
 						RunService.Heartbeat:Wait()
 					end
 					if autoBuildRunning then
 						activeScale += 1
 						task.spawn(function()
-							pcall(function()
-								scaleRF:InvokeServer(targetObj, item.size, targetCF)
-							end)
+							pcall(scaleRF.InvokeServer, scaleRF, targetObj, item.size, targetCF)
 							activeScale -= 1
 						end)
 					end
