@@ -1,4 +1,4 @@
--- Auto Builder (Universal Format + Low-Lag Fast Preview + High-Volume 4-Batch Build)
+-- Auto Builder (Universal Format + Bound Function Blocks + Low-Lag Fast Preview + High-Volume 4-Batch Build)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -67,14 +67,15 @@ local function fmtNum(n)
 	return string.format("%.4f", num):gsub("0+$", ""):gsub("%.$", "")
 end
 
-local function makeV2Entry(id, posVec, rotDegVec, sizeVec, colorVec, props)
+local function makeV2Entry(id, posVec, rotDegVec, sizeVec, colorVec, props, extra)
 	local p = props or {}
+	local ex = extra or {}
 	local pos = posVec or Vector3.zero
 	local rot = rotDegVec or Vector3.zero
 	local sz = sizeVec or Vector3.one
 	local cl = colorVec or Vector3.one
 
-	return {
+	local entry = {
 		i = math.floor(tonumber(id) or 1),
 		p = string.format("%s,%s,%s", fmtNum(pos.X), fmtNum(pos.Y), fmtNum(pos.Z)),
 		r = string.format("%s,%s,%s", fmtNum(rot.X), fmtNum(rot.Y), fmtNum(rot.Z)),
@@ -85,6 +86,27 @@ local function makeV2Entry(id, posVec, rotDegVec, sizeVec, colorVec, props)
 		a = type(p.a) == "boolean" and p.a or true,
 		tr = tonumber(p.tr) or 0,
 	}
+	if type(ex.bindId) == "number" then
+		entry.bindId = ex.bindId
+	end
+	return entry
+end
+
+local function makeFunctionBinding(id, blockName, posVec, bindData)
+	local b = bindData or {}
+	local pos = posVec or Vector3.zero
+	local out = {
+		Id = math.floor(tonumber(id) or 1),
+		Block = tostring(blockName or ""),
+		Position = string.format("%s,%s,%s", fmtNum(pos.X), fmtNum(pos.Y), fmtNum(pos.Z)),
+		Function = true,
+	}
+	for k, v in pairs(b) do
+		if out[k] == nil then
+			out[k] = v
+		end
+	end
+	return out
 end
 
 local builtInBuilds = {
@@ -123,6 +145,40 @@ local builtInBuilds = {
 			Bindings = {},
 		}
 	end)(),
+	["Preset: Bound Function Rig"] = {
+		v = 2,
+		b = {
+			WoodBlock = {
+				makeV2Entry(1, Vector3.new(0, 1, 0), Vector3.zero, Vector3.new(4, 1, 6), Vector3.new(0.55, 0.35, 0.2), {}),
+			},
+			Seat = {
+				makeV2Entry(2, Vector3.new(0, 2, 0), Vector3.zero, Vector3.new(2, 1, 2), Vector3.new(0.85, 0.2, 0.2), {}, { bindId = 1 }),
+			},
+			JetTurbine = {
+				makeV2Entry(3, Vector3.new(-1.5, 2, 3), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.2, 0.65, 0.95), {}, { bindId = 2 }),
+				makeV2Entry(4, Vector3.new(1.5, 2, 3), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.2, 0.65, 0.95), {}, { bindId = 3 }),
+			},
+		},
+		Bindings = {
+			makeFunctionBinding(1, "Seat", Vector3.new(0, 2, 0), {
+				Channel = "Main",
+				Throttle = 1,
+				Mode = "Pilot",
+			}),
+			makeFunctionBinding(2, "JetTurbine", Vector3.new(-1.5, 2, 3), {
+				Channel = "Main",
+				Key = "W",
+				Thrust = 100,
+				BoundToId = 2,
+			}),
+			makeFunctionBinding(3, "JetTurbine", Vector3.new(1.5, 2, 3), {
+				Channel = "Main",
+				Key = "W",
+				Thrust = 100,
+				BoundToId = 3,
+			}),
+		},
+	},
 }
 
 -- Character & Tool Helpers
@@ -415,7 +471,6 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 		return 0, total
 	end
 
-	-- Pre-cache owned counts once before starting workers
 	for _, item in ipairs(items) do
 		local bName = item.block
 		if blockCountCache[bName] == nil then
@@ -541,6 +596,11 @@ local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boun
 					part.Material = props.Material
 				end
 			end
+
+			if item.bindId ~= nil then
+				targetObj:SetAttribute("FunctionBindId", item.bindId)
+				targetObj:SetAttribute("IsFunctionBlock", item.isFunction == true)
+			end
 		end
 
 		if idx % PROPERTY_YIELD_EVERY == 0 then
@@ -554,49 +614,6 @@ local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boun
 	while activeScale > 0 do
 		RunService.Heartbeat:Wait()
 	end
-end
-
--- Batch 4: Bindings Using Spatial Cache
-local function applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone, sharedCache)
-	if type(bindings) ~= "table" or #bindings == 0 then
-		return 0
-	end
-	local cache = sharedCache or buildCandidateCache(zone)
-	local applied = 0
-	local pivotPos = (plotOriginCF * CFrame.new(boundsCenter)).Position + nudgeOffset
-
-	for _, bind in ipairs(bindings) do
-		if not autoBuildRunning then break end
-		if type(bind) == "table" then
-			local bName = tostring(bind.Block or bind.block or bind.BlockName or bind.Name or "")
-			local bPos = bind.Position or bind.pos or bind.p or bind.Origin
-			local targetCF = nil
-			if typeof(bPos) == "Vector3" or (type(bPos) == "table" and #bPos >= 3) then
-				local rawPos = typeof(bPos) == "Vector3" and bPos
-					or Vector3.new(tonumber(bPos[1]) or 0, tonumber(bPos[2]) or 0, tonumber(bPos[3]) or 0)
-				targetCF = CFrame.new(pivotPos + previewRotation:VectorToWorldSpace(rawPos - boundsCenter)) * previewRotation
-			end
-
-			local targetObj = nil
-			if targetCF and bName ~= "" then
-				targetObj = findCachedBlockNear(cache, bName, targetCF.Position, 8)
-			end
-			if not targetObj and bName ~= "" and cache.byName[bName] and cache.byName[bName][1] then
-				targetObj = cache.byName[bName][1].obj
-			end
-
-			if targetObj then
-				for k, v in pairs(bind) do
-					if k ~= "Block" and k ~= "block" and k ~= "BlockName" and k ~= "Name"
-						and k ~= "Position" and k ~= "pos" and k ~= "p" and k ~= "Origin" then
-						targetObj:SetAttribute("Binding_" .. tostring(k), v)
-					end
-				end
-				applied += 1
-			end
-		end
-	end
-	return applied
 end
 
 -- Universal Format Parsers & Normalizers
@@ -775,6 +792,7 @@ local function normalizePartRecord(part, fallbackBlockName, fallbackId)
 	local rawTrans = pickField(part, { "tr", "transparency", "Transparency", "trans" })
 	local rawAlpha = pickField(part, { "alpha", "Alpha", "opacity", "Opacity" })
 	local rawMat = pickField(part, { "mat", "material", "Material" })
+	local rawBindId = pickField(part, { "bindId", "BindId", "bindingId", "BindingId", "BoundToId", "boundToId" })
 
 	local transparency = tonumber(rawTrans)
 	if transparency == nil and tonumber(rawAlpha) ~= nil then
@@ -788,6 +806,7 @@ local function normalizePartRecord(part, fallbackBlockName, fallbackId)
 		id = numericId,
 		block = blockName,
 		isFunction = isFunctionBlockName(blockName),
+		bindId = tonumber(rawBindId),
 		cf = cf,
 		size = sizeVec,
 		props = {
@@ -803,7 +822,10 @@ end
 
 local function extractBindings(rawTable)
 	if type(rawTable) ~= "table" then return {} end
-	local rawBinds = pickField(rawTable, { "Bindings", "bindings", "Connections", "connections", "Links", "links", "Wiring", "wiring" })
+	local rawBinds = pickField(rawTable, {
+		"Bindings", "bindings", "FunctionBindings", "functionBindings",
+		"Connections", "connections", "Links", "links", "Wiring", "wiring"
+	})
 	if type(rawBinds) ~= "table" then return {} end
 	local out = {}
 	for _, b in pairs(rawBinds) do
@@ -812,6 +834,82 @@ local function extractBindings(rawTable)
 		end
 	end
 	return out
+end
+
+-- Batch 4: Bound Function Blocks & Bindings Using Spatial Cache
+local function applyBindingsBatch(bindings, entries, plotOriginCF, boundsCenter, zone, sharedCache)
+	if type(bindings) ~= "table" or #bindings == 0 then
+		return 0
+	end
+	local cache = sharedCache or buildCandidateCache(zone)
+	local applied = 0
+	local pivotPos = (plotOriginCF * CFrame.new(boundsCenter)).Position + nudgeOffset
+
+	-- Map bindId -> entry for fast lookup when a binding references an entry ID
+	local entryById = {}
+	if type(entries) == "table" then
+		for _, item in ipairs(entries) do
+			if item.id ~= nil then
+				entryById[item.id] = item
+			end
+			if item.bindId ~= nil then
+				entryById[item.bindId] = item
+			end
+		end
+	end
+
+	for idx, bind in ipairs(bindings) do
+		if not autoBuildRunning then break end
+		if type(bind) == "table" then
+			local bName = tostring(pickField(bind, { "Block", "block", "BlockName", "blockName", "Name", "name", "Target", "target" }) or "")
+			local bPos = pickField(bind, { "Position", "position", "pos", "p", "Origin", "origin" })
+			local refId = tonumber(pickField(bind, { "BoundToId", "boundToId", "BindId", "bindId", "Id", "id" }))
+
+			local targetCF = nil
+			local posVec = parseCsv3(bPos)
+			if posVec then
+				targetCF = CFrame.new(pivotPos + previewRotation:VectorToWorldSpace(posVec - boundsCenter)) * previewRotation
+			elseif refId and entryById[refId] then
+				local refItem = entryById[refId]
+				if bName == "" then bName = refItem.block end
+				targetCF = getAnchoredCFrame(refItem, plotOriginCF, boundsCenter)
+			end
+
+			local targetObj = nil
+			if targetCF and bName ~= "" then
+				targetObj = findCachedBlockNear(cache, bName, targetCF.Position, 8)
+			end
+			if not targetObj and bName ~= "" and cache.byName[bName] and cache.byName[bName][1] then
+				targetObj = cache.byName[bName][1].obj
+			end
+
+			if targetObj then
+				targetObj:SetAttribute("HasFunctionBinding", true)
+				targetObj:SetAttribute("IsFunctionBlock", isFunctionBlockName(bName) or bind.Function == true)
+				if refId then
+					targetObj:SetAttribute("BindingIndex", refId)
+				else
+					targetObj:SetAttribute("BindingIndex", idx)
+				end
+
+				for k, v in pairs(bind) do
+					if k ~= "Block" and k ~= "block" and k ~= "BlockName" and k ~= "blockName" and k ~= "Name"
+						and k ~= "Position" and k ~= "position" and k ~= "pos" and k ~= "p" and k ~= "Origin" then
+						if type(v) == "table" then
+							local okEnc, encoded = pcall(HttpService.JSONEncode, HttpService, v)
+							if okEnc then
+								targetObj:SetAttribute("Binding_" .. tostring(k), encoded)
+							end
+						elseif typeof(v) ~= "Instance" and typeof(v) ~= "function" then
+							targetObj:SetAttribute("Binding_" .. tostring(k), v)
+						end
+					end
+				end
+				applied += 1
+			end
+		end
+	end
+	return applied
 end
 
 local function normalizeUniversalBuild(rawData)
@@ -876,7 +974,7 @@ local function normalizeUniversalBuild(rawData)
 	if #normalized == 0 then
 		local ignoredKeys = {
 			v = true, version = true, meta = true, metadata = true,
-			bindings = true, connections = true, links = true, wiring = true,
+			bindings = true, functionbindings = true, connections = true, links = true, wiring = true,
 			name = true, author = true, anchor = true, origin = true,
 		}
 		for k, v in pairs(rawData) do
@@ -957,8 +1055,9 @@ local function encodeSingleLineV2(payload)
 		local entries = payload.b[bName] or {}
 		local encodedEntries = {}
 		for _, item in ipairs(entries) do
+			local bindPart = type(item.bindId) == "number" and string.format(',"bindId":%d', item.bindId) or ""
 			local entryJson = string.format(
-				'{"i":%d,"p":"%s","r":"%s","sz":"%s","cl":"%s","ss":%s,"cc":%s,"a":%s,"tr":%s}',
+				'{"i":%d,"p":"%s","r":"%s","sz":"%s","cl":"%s","ss":%s,"cc":%s,"a":%s,"tr":%s%s}',
 				math.floor(tonumber(item.i) or 1),
 				tostring(item.p or "0,0,0"),
 				tostring(item.r or "0,0,0"),
@@ -967,14 +1066,73 @@ local function encodeSingleLineV2(payload)
 				tostring(item.ss == true),
 				tostring(item.cc == true),
 				tostring(item.a == true),
-				fmtNum(item.tr or 0)
+				fmtNum(item.tr or 0),
+				bindPart
 			)
 			table.insert(encodedEntries, entryJson)
 		end
 		table.insert(bParts, HttpService:JSONEncode(bName) .. ":[" .. table.concat(encodedEntries, ",") .. "]")
 	end
 
-	return string.format('{"v":%d,"b":{%s}}', tonumber(payload.v) or 2, table.concat(bParts, ","))
+	local bindJson = ""
+	if type(payload.Bindings) == "table" and #payload.Bindings > 0 then
+		local okEnc, encodedBinds = pcall(HttpService.JSONEncode, HttpService, payload.Bindings)
+		if okEnc and type(encodedBinds) == "string" then
+			bindJson = ',"Bindings":' .. encodedBinds
+		end
+	end
+
+	return string.format('{"v":%d,"b":{%s}%s}', tonumber(payload.v) or 2, table.concat(bParts, ","), bindJson)
+end
+
+local function collectObjectBindingData(targetObj, part, blockName, entryId)
+	local bindFields = {}
+	local hasBind = isFunctionBlockName(blockName)
+
+	local function absorbAttributesFrom(inst)
+		if not inst then return end
+		for attrName, attrVal in pairs(inst:GetAttributes()) do
+			if typeof(attrVal) ~= "Instance" and typeof(attrVal) ~= "function" then
+				if string.sub(attrName, 1, 8) == "Binding_" then
+					local cleanKey = string.sub(attrName, 9)
+					if cleanKey ~= "" then
+						bindFields[cleanKey] = attrVal
+						hasBind = true
+					end
+				elseif string.find(string.lower(attrName), "bind", 1, true)
+					or string.find(string.lower(attrName), "key", 1, true)
+					or string.find(string.lower(attrName), "mode", 1, true)
+					or string.find(string.lower(attrName), "thrust", 1, true)
+					or string.find(string.lower(attrName), "channel", 1, true)
+					or string.find(string.lower(attrName), "trigger", 1, true) then
+					bindFields[attrName] = attrVal
+					hasBind = true
+				end
+			end
+		end
+	end
+
+	absorbAttributesFrom(targetObj)
+	if part and part ~= targetObj then
+		absorbAttributesFrom(part)
+	end
+
+	for _, desc in ipairs(targetObj:GetDescendants()) do
+		if desc:IsA("BindableEvent") or desc:IsA("BindableFunction") or desc:IsA("RemoteEvent") or desc:IsA("RemoteFunction")
+			or desc:IsA("VehicleSeat") or desc:IsA("Seat") or desc:IsA("ClickDetector") or desc:IsA("ProximityPrompt")
+			or desc:IsA("Constraint") then
+			hasBind = true
+			bindFields.Component = desc.ClassName
+			absorbAttributesFrom(desc)
+		end
+	end
+
+	if not hasBind then
+		return nil
+	end
+
+	bindFields.BoundToId = entryId
+	return makeFunctionBinding(entryId, blockName, part.Position, bindFields)
 end
 
 local function exportPlotToV2(zoneObj)
@@ -982,6 +1140,7 @@ local function exportPlotToV2(zoneObj)
 	if not zonePart then return nil, 0 end
 
 	local bGroups = {}
+	local bindingsList = {}
 	local seenObjects = {}
 	local nextId = 1
 	local totalCount = 0
@@ -1021,9 +1180,13 @@ local function exportPlotToV2(zoneObj)
 					if not bGroups[blockName] then
 						bGroups[blockName] = {}
 					end
+					local thisId = nextId
+					local bindRec = collectObjectBindingData(targetObj, part, blockName, thisId)
+					local bindIdAttr = bindRec and thisId or nil
+
 					local rotDeg = cframeToRotDeg(part.CFrame)
 					table.insert(bGroups[blockName], makeV2Entry(
-						nextId,
+						thisId,
 						part.Position,
 						rotDeg,
 						part.Size,
@@ -1033,8 +1196,12 @@ local function exportPlotToV2(zoneObj)
 							cc = part.CanCollide,
 							a = part.Anchored,
 							tr = part.Transparency,
-						}
+						},
+						{ bindId = bindIdAttr }
 					))
+					if bindRec then
+						table.insert(bindingsList, bindRec)
+					end
 					nextId += 1
 					totalCount += 1
 				end
@@ -1046,7 +1213,7 @@ local function exportPlotToV2(zoneObj)
 	if blocksFolder then collectFromContainer(blocksFolder) end
 	if zoneObj ~= blocksFolder then collectFromContainer(zoneObj) end
 
-	return { v = 2, b = bGroups }, totalCount
+	return { v = 2, b = bGroups, Bindings = bindingsList }, totalCount
 end
 
 -- File Discovery & Cached Loading
@@ -2148,7 +2315,7 @@ savePlotBtn.MouseButton1Click:Connect(function()
 		selectedFile = rawName
 		fileDropdown.refresh(fileList, selectedFile)
 		syncBlockListFromFile(true)
-		statusLabel.Text = string.format("Saved %d parts to %s", count, rawName)
+		statusLabel.Text = string.format("Saved %d parts (%d bind) to %s", count, #(payload.Bindings or {}), rawName)
 	else
 		statusLabel.Text = "Status: Failed writing " .. rawName
 	end
@@ -2292,7 +2459,7 @@ local function runAutoBuild()
 	local appliedBindings = 0
 	if autoBuildRunning and #bindings > 0 then
 		statusLabel.Text = string.format("Batch 4/4 Bindings (%d)...", #bindings)
-		appliedBindings = applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone, sharedCache)
+		appliedBindings = applyBindingsBatch(bindings, entries, plotOriginCF, boundsCenter, zone, sharedCache)
 	end
 
 	local totalPlaced = staticOk + funcOk
