@@ -10,11 +10,13 @@ local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 local blockData = player:WaitForChild("Data")
 
--- Tuning (Zero artificial delays)
+-- Tuning (Zero artificial delays; adaptive concurrency adjusts around server burst/throttle)
+local INITIAL_CONCURRENT_PLACE = 18
+local MIN_CONCURRENT_PLACE = 6
 local MAX_CONCURRENT_PLACE = 32
-local MAX_CONCURRENT_SCALE = 32
-local PROPERTY_YIELD_EVERY = 250
-local CACHE_YIELD_EVERY = 400
+local MAX_CONCURRENT_SCALE = 28
+local PROPERTY_YIELD_EVERY = 300
+local CACHE_YIELD_EVERY = 500
 local GRID_CELL_SIZE = 10
 
 -- State
@@ -264,6 +266,31 @@ local function computeEntryCenter(entries)
 	return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
 end
 
+-- Serpentine Y -> Z -> X Field Sweep Order (Fast Layer/Row Field Placement)
+local function sortFieldWavefront(entries)
+	if not entries or #entries <= 1 then return end
+	table.sort(entries, function(a, b)
+		local pa, pb = a.cf.Position, b.cf.Position
+		local ya = math.floor(pa.Y * 10 + 0.5)
+		local yb = math.floor(pb.Y * 10 + 0.5)
+		if ya ~= yb then
+			return ya < yb
+		end
+		local za = math.floor(pa.Z * 10 + 0.5)
+		local zb = math.floor(pb.Z * 10 + 0.5)
+		if za ~= zb then
+			return za < zb
+		end
+		local xa = math.floor(pa.X * 10 + 0.5)
+		local xb = math.floor(pb.X * 10 + 0.5)
+		if (za % 2) == 0 then
+			return xa < xb
+		else
+			return xa > xb
+		end
+	end)
+end
+
 local function getAnchoredCFrame(item, plotOriginCF, boundsCenter)
 	local localOffset = item.cf.Position - boundsCenter
 	local rotatedLocalOffset = previewRotation:VectorToWorldSpace(localOffset)
@@ -406,7 +433,7 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 	return bestObj
 end
 
--- Undelayed Sliding-Window Concurrent Batch Runner
+-- Adaptive Sliding-Window Concurrent Batch Runner (No Artificial Delays)
 local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache, onItemDone)
 	local total = #items
 	if total == 0 then return 0, 0 end
@@ -422,9 +449,27 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 	local okCount = 0
 	local failCount = 0
 	local lastReported = -1
+	local targetConcurrency = math.clamp(INITIAL_CONCURRENT_PLACE, MIN_CONCURRENT_PLACE, MAX_CONCURRENT_PLACE)
+	local streakOk = 0
+
+	local function adjustConcurrency(succeeded, rtt)
+		if not succeeded or rtt > 0.35 then
+			streakOk = 0
+			targetConcurrency = math.max(MIN_CONCURRENT_PLACE, math.floor(targetConcurrency * 0.75))
+		else
+			streakOk += 1
+			if streakOk >= 24 and rtt < 0.14 then
+				streakOk = 0
+				targetConcurrency = math.min(MAX_CONCURRENT_PLACE, targetConcurrency + 2)
+			end
+		end
+	end
 
 	local function spawnNext()
 		if not autoBuildRunning or nextIndex > total then
+			return
+		end
+		if activeWorkers >= targetConcurrency then
 			return
 		end
 
@@ -445,6 +490,7 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 		local anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true
 
 		task.spawn(function()
+			local t0 = os.clock()
 			local ok, res = pcall(function()
 				return rf:InvokeServer(
 					bName,
@@ -456,27 +502,36 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 					false
 				)
 			end)
-			if ok and res ~= false then
+			local rtt = os.clock() - t0
+			local succeeded = (ok and res ~= false)
+			if succeeded then
 				okCount += 1
 			else
 				failCount += 1
 			end
+			adjustConcurrency(succeeded, rtt)
 			finishedCount += 1
 			activeWorkers -= 1
-			spawnNext()
+
+			while autoBuildRunning and activeWorkers < targetConcurrency and nextIndex <= total do
+				spawnNext()
+			end
 		end)
 	end
 
-	local initialCount = math.min(MAX_CONCURRENT_PLACE, total)
-	for _ = 1, initialCount do
-		if not autoBuildRunning then break end
+	while autoBuildRunning and activeWorkers < targetConcurrency and nextIndex <= total do
 		spawnNext()
 	end
 
 	while finishedCount < total and (autoBuildRunning or activeWorkers > 0) do
+		if autoBuildRunning and activeWorkers < targetConcurrency and nextIndex <= total then
+			while autoBuildRunning and activeWorkers < targetConcurrency and nextIndex <= total do
+				spawnNext()
+			end
+		end
 		if onItemDone and finishedCount ~= lastReported then
 			lastReported = finishedCount
-			onItemDone(finishedCount, total)
+			onItemDone(finishedCount, total, targetConcurrency)
 		end
 		RunService.Heartbeat:Wait()
 	end
@@ -488,7 +543,7 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 	end
 
 	if onItemDone then
-		onItemDone(total, total)
+		onItemDone(total, total, targetConcurrency)
 	end
 	return okCount, failCount
 end
@@ -2246,28 +2301,46 @@ local function runAutoBuild()
 		end
 	end
 
+	sortFieldWavefront(staticEntries)
+	sortFieldWavefront(functionEntries)
+
 	local blockCountCache = {}
 	local startClock = os.clock()
+	local lastWindowClock = startClock
+	local lastWindowDone = 0
+	local rollingRate = 0
+
+	local function formatSpeed(doneCount)
+		local now = os.clock()
+		local dt = now - lastWindowClock
+		if dt >= 0.5 then
+			rollingRate = (doneCount - lastWindowDone) / dt
+			lastWindowClock = now
+			lastWindowDone = doneCount
+		elseif rollingRate == 0 then
+			rollingRate = doneCount / math.max(now - startClock, 0.05)
+		end
+		return rollingRate
+	end
 
 	statusLabel.Text = string.format("Batch 1/4 Static (%d)...", #staticEntries)
 	local staticOk, staticFail = runConcurrentBatch(
 		staticEntries, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache,
-		function(done, total)
-			local elapsed = math.max(os.clock() - startClock, 0.05)
-			local rate = done / elapsed
-			statusLabel.Text = string.format("B1 Static: %d/%d (%.1f/s)", done, total, rate)
+		function(done, total, conc)
+			statusLabel.Text = string.format("B1 Static: %d/%d (%.1f/s | w:%d)", done, total, formatSpeed(done), conc or INITIAL_CONCURRENT_PLACE)
 		end
 	)
 
 	local funcOk, funcFail = 0, 0
 	if autoBuildRunning and #functionEntries > 0 then
+		lastWindowClock = os.clock()
+		lastWindowDone = 0
+		rollingRate = 0
 		statusLabel.Text = string.format("Batch 2/4 Function (%d)...", #functionEntries)
 		funcOk, funcFail = runConcurrentBatch(
 			functionEntries, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache,
-			function(done, total)
-				local elapsed = math.max(os.clock() - startClock, 0.05)
-				local rate = (staticOk + done) / elapsed
-				statusLabel.Text = string.format("B2 Func: %d/%d (%.1f/s)", done, total, rate)
+			function(done, total, conc)
+				statusLabel.Text = string.format("B2 Func: %d/%d (%.1f/s | w:%d)", done, total, formatSpeed(done), conc or INITIAL_CONCURRENT_PLACE)
 			end
 		)
 	end
