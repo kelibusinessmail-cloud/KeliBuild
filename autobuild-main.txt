@@ -1,4 +1,4 @@
--- Auto Builder (Universal Format + Bound Function Blocks + Plot-Relative Export & Build + Low-Lag Preview)
+-- Auto Builder (Universal Format + Bound Function Blocks + Plot-Surface Positioning + Low-Lag Preview)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -17,6 +17,7 @@ local PROPERTY_YIELD_EVERY = 350
 local CACHE_YIELD_EVERY = 600
 local GRID_CELL_SIZE = 10
 local ZONE_MARGIN_STUDS = 12
+local USE_SURFACE_SPACE_FOR_RF = false -- Set true if BuildingTool RF expects CFrame relative to top of zonePart
 
 -- State
 local autoBuildRunning = false
@@ -26,6 +27,7 @@ local rotateStepDeg = 15
 local nudgeOffset = Vector3.zero
 local previewRotation = CFrame.identity
 local currentBoundsCenter = Vector3.zero
+local currentMinY = 0
 local currentPlotOriginCF = CFrame.identity
 
 local selectedFile = "None"
@@ -132,7 +134,7 @@ local builtInBuilds = {
 			for z = -2, 2 do
 				table.insert(parts, makeV2Entry(
 					idCounter,
-					Vector3.new(x * 2, 1, z * 2),
+					Vector3.new(x * 2, 0.5, z * 2),
 					Vector3.zero,
 					Vector3.new(2, 1, 2),
 					Vector3.new(0.65, 0.85, 1),
@@ -154,10 +156,10 @@ local builtInBuilds = {
 		v = 2,
 		b = {
 			WoodBlock = {
-				makeV2Entry(1, Vector3.new(0, 1, 0), Vector3.zero, Vector3.new(4, 1, 6), Vector3.new(0.55, 0.35, 0.2), {}, { plotRelative = true }),
+				makeV2Entry(1, Vector3.new(0, 0.5, 0), Vector3.zero, Vector3.new(4, 1, 6), Vector3.new(0.55, 0.35, 0.2), {}, { plotRelative = true }),
 			},
 			Seat = {
-				makeV2Entry(2, Vector3.new(0, 2, 0), Vector3.zero, Vector3.new(2, 1, 2), Vector3.new(0.85, 0.2, 0.2), {}, { bindId = 1, plotRelative = true }),
+				makeV2Entry(2, Vector3.new(0, 1.5, 0), Vector3.zero, Vector3.new(2, 1, 2), Vector3.new(0.85, 0.2, 0.2), {}, { bindId = 1, plotRelative = true }),
 			},
 			JetTurbine = {
 				makeV2Entry(3, Vector3.new(-1.5, 2, 3), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.2, 0.65, 0.95), {}, { bindId = 2, plotRelative = true }),
@@ -165,7 +167,7 @@ local builtInBuilds = {
 			},
 		},
 		Bindings = {
-			makeFunctionBinding(1, "Seat", Vector3.new(0, 2, 0), {
+			makeFunctionBinding(1, "Seat", Vector3.new(0, 1.5, 0), {
 				Channel = "Main",
 				Throttle = 1,
 				Mode = "Pilot",
@@ -248,7 +250,6 @@ local function getZonePart(zone)
 	if not zone then return nil end
 	if zone:IsA("BasePart") then return zone end
 	if zone:IsA("Model") then
-		-- Prefer a larger plot/base part if present, otherwise PrimaryPart / first BasePart
 		local bestPart = zone.PrimaryPart
 		local bestArea = bestPart and (bestPart.Size.X * bestPart.Size.Z) or -1
 		for _, desc in ipairs(zone:GetDescendants()) do
@@ -309,11 +310,10 @@ local function isPointInZoneXZ(pos, zonePart, extraMargin)
 	return math.abs(localPos.X) <= halfX and math.abs(localPos.Z) <= halfZ
 end
 
-local function getPlotOriginCFrame(zonePartOverride)
+local function getPlotSurfaceCFrame(zonePartOverride)
 	local zonePart = zonePartOverride or getZonePart(getPlayerZone())
 	if zonePart then
-		local topY = zonePart.Size.Y * 0.5
-		return zonePart.CFrame * CFrame.new(0, topY, 0)
+		return zonePart.CFrame * CFrame.new(0, zonePart.Size.Y * 0.5, 0)
 	end
 	local hrp = getHRP()
 	if hrp then
@@ -322,16 +322,17 @@ local function getPlotOriginCFrame(zonePartOverride)
 	return CFrame.identity
 end
 
-local function computeEntryCenter(entries)
+local function computeEntryBounds(entries)
 	if not entries or #entries == 0 then
-		return Vector3.zero
+		return Vector3.zero, 0
 	end
 	local minX, minY, minZ = math.huge, math.huge, math.huge
 	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
 	for i, item in ipairs(entries) do
 		local pos = item.cf.Position
+		local halfH = ((item.size and item.size.Y) or 1) * 0.5
 		if pos.X < minX then minX = pos.X end
-		if pos.Y < minY then minY = pos.Y end
+		if (pos.Y - halfH) < minY then minY = pos.Y - halfH end
 		if pos.Z < minZ then minZ = pos.Z end
 		if pos.X > maxX then maxX = pos.X end
 		if pos.Y > maxY then maxY = pos.Y end
@@ -340,25 +341,25 @@ local function computeEntryCenter(entries)
 			RunService.Heartbeat:Wait()
 		end
 	end
-	return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
+	return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5), minY
 end
 
-local function getAnchoredCFrame(item, plotOriginCF, boundsCenter)
-	-- Plot-relative entries already store coordinates relative to the plot origin
+-- Standard autobuilder placement:
+-- * Plot-relative items: anchor directly on the target plot's top surface via ToWorldSpace
+-- * External / raw-coordinate items: center XZ on the plot, rest bottom at Y = 0 above plot surface
+local function getAnchoredCFrame(item, plotSurfaceCF, boundsCenter, minY)
+	local transformCF = CFrame.new(nudgeOffset) * previewRotation
+
 	if item.isPlotRelative then
-		local rotatedPos = previewRotation:VectorToWorldSpace(item.cf.Position)
-		local finalWorldPos = (plotOriginCF * CFrame.new(rotatedPos + nudgeOffset)).Position
-		local finalRot = previewRotation * item.cf.Rotation
-		return CFrame.new(finalWorldPos) * finalRot
+		return plotSurfaceCF * transformCF * item.cf
 	end
 
-	-- Legacy / unanchored builds: center around boundsCenter on the plot
-	local localOffset = item.cf.Position - boundsCenter
-	local rotatedLocalOffset = previewRotation:VectorToWorldSpace(localOffset)
-	local pivotWorldPos = (plotOriginCF * CFrame.new(0, math.max(0, -boundsCenter.Y), 0)).Position + nudgeOffset
-	local finalWorldPos = pivotWorldPos + rotatedLocalOffset
-	local finalRot = previewRotation * item.cf.Rotation
-	return CFrame.new(finalWorldPos) * finalRot
+	local anchorLocalOffset = Vector3.new(boundsCenter.X, minY or 0, boundsCenter.Z)
+	local localFromAnchor = item.cf.Position - anchorLocalOffset
+	local rotatedLocalPos = transformCF:VectorToWorldSpace(localFromAnchor)
+	local worldPos = plotSurfaceCF:PointToWorldSpace(rotatedLocalPos)
+	local worldRot = previewRotation * item.cf.Rotation
+	return CFrame.new(worldPos) * worldRot
 end
 
 local function getTargetPart(instanceObj)
@@ -495,7 +496,7 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 end
 
 -- Persistent Worker Pool Batch Runner (No Artificial Delays, Minimal Allocation)
-local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache, onItemDone)
+local function runConcurrentBatch(items, buildTool, zonePart, plotSurfaceCF, boundsCenter, minY, blockCountCache, onItemDone)
 	local total = #items
 	if total == 0 then return 0, 0 end
 	local rf = buildTool and buildTool:FindFirstChild("RF")
@@ -510,7 +511,7 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 		end
 	end
 
-	local zoneCF = zonePart.CFrame
+	local spaceAnchorCF = USE_SURFACE_SPACE_FOR_RF and plotSurfaceCF or zonePart.CFrame
 	local nextIndex = 1
 	local liveWorkers = 0
 	local finishedCount = 0
@@ -530,8 +531,8 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 			local item = items[idx]
 			local bName = item.block
 			local ownedCount = blockCountCache[bName] or 1
-			local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
-			local relCF = zoneCF:ToObjectSpace(targetCF)
+			local targetCF = getAnchoredCFrame(item, plotSurfaceCF, boundsCenter, minY)
+			local relCF = spaceAnchorCF:ToObjectSpace(targetCF)
 			local countArg = ownedCount > 0 and ownedCount or 1
 			local anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true
 
@@ -574,7 +575,7 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 end
 
 -- Batch 3: Properties & Scaling (Skips Scaling When Size Already Matches)
-local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
+local function applyPropertiesBatch(entries, scaleTool, zone, plotSurfaceCF, boundsCenter, minY, sharedCache, statusLabel)
 	local total = #entries
 	if total == 0 then return end
 	local cache = sharedCache or buildCandidateCache(zone, statusLabel)
@@ -584,7 +585,7 @@ local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boun
 	for idx, item in ipairs(entries) do
 		if not autoBuildRunning then break end
 
-		local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
+		local targetCF = getAnchoredCFrame(item, plotSurfaceCF, boundsCenter, minY)
 		local targetObj = findCachedBlockNear(cache, item.block, targetCF.Position, 6)
 		if targetObj then
 			local part = getTargetPart(targetObj)
@@ -871,12 +872,13 @@ local function extractBindings(rawTable)
 end
 
 -- Batch 4: Bound Function Blocks & Bindings Using Spatial Cache
-local function applyBindingsBatch(bindings, entries, plotOriginCF, boundsCenter, zone, sharedCache)
+local function applyBindingsBatch(bindings, entries, plotSurfaceCF, boundsCenter, minY, zone, sharedCache)
 	if type(bindings) ~= "table" or #bindings == 0 then
 		return 0
 	end
 	local cache = sharedCache or buildCandidateCache(zone)
 	local applied = 0
+	local transformCF = CFrame.new(nudgeOffset) * previewRotation
 
 	local entryById = {}
 	if type(entries) == "table" then
@@ -900,12 +902,12 @@ local function applyBindingsBatch(bindings, entries, plotOriginCF, boundsCenter,
 			local targetCF = nil
 			local posVec = parseCsv3(bPos)
 			if posVec then
-				local rotatedPos = previewRotation:VectorToWorldSpace(posVec)
-				targetCF = CFrame.new((plotOriginCF * CFrame.new(rotatedPos + nudgeOffset)).Position) * previewRotation
+				local rotatedPos = transformCF:VectorToWorldSpace(posVec)
+				targetCF = CFrame.new(plotSurfaceCF:PointToWorldSpace(rotatedPos)) * previewRotation
 			elseif refId and entryById[refId] then
 				local refItem = entryById[refId]
 				if bName == "" then bName = refItem.block end
-				targetCF = getAnchoredCFrame(refItem, plotOriginCF, boundsCenter)
+				targetCF = getAnchoredCFrame(refItem, plotSurfaceCF, boundsCenter, minY)
 			end
 
 			local targetObj = nil
@@ -1174,7 +1176,7 @@ local function exportPlotToV2(zoneObj)
 	local zonePart = getZonePart(zoneObj)
 	if not zonePart then return nil, 0 end
 
-	local originCF = getPlotOriginCFrame(zonePart)
+	local surfaceCF = getPlotSurfaceCFrame(zonePart)
 	local bGroups = {}
 	local bindingsList = {}
 	local seenObjects = {}
@@ -1217,7 +1219,7 @@ local function exportPlotToV2(zoneObj)
 						bGroups[blockName] = {}
 					end
 					local thisId = nextId
-					local relCF = originCF:ToObjectSpace(part.CFrame)
+					local relCF = surfaceCF:ToObjectSpace(part.CFrame)
 					local relPos = relCF.Position
 					local relRotDeg = cframeToRotDeg(relCF.Rotation)
 
@@ -1513,15 +1515,19 @@ local function ensureManualDraggers(pivotPos, onDragDelta)
 	updateDraggerTransforms(pivotPos)
 end
 
+local function getDraggerPivotPos()
+	return (currentPlotOriginCF * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
+end
+
 local function updatePreviewTransformsOnly(statusLabel)
 	if not previewEnabled or not previewFolder or #previewEntriesCache == 0 then
 		return false
 	end
 
-	currentPlotOriginCF = getPlotOriginCFrame()
+	currentPlotOriginCF = getPlotSurfaceCFrame()
 	for idx, rec in ipairs(previewEntriesCache) do
 		if rec.obj and rec.obj.Parent then
-			local anchoredCF = getAnchoredCFrame(rec.item, currentPlotOriginCF, currentBoundsCenter)
+			local anchoredCF = getAnchoredCFrame(rec.item, currentPlotOriginCF, currentBoundsCenter, currentMinY)
 			rec.lastCF = applyPreviewTransformToObject(rec.obj, anchoredCF, rec.item.size, rec.entryColor, false, rec.lastCF)
 		end
 		if idx % 300 == 0 then
@@ -1529,8 +1535,7 @@ local function updatePreviewTransformsOnly(statusLabel)
 		end
 	end
 
-	local pivotPos = (currentPlotOriginCF * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
-	ensureManualDraggers(pivotPos, function(deltaStuds)
+	ensureManualDraggers(getDraggerPivotPos(), function(deltaStuds)
 		nudgeOffset += deltaStuds
 		updatePreviewTransformsOnly(statusLabel)
 	end)
@@ -1569,8 +1574,8 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 	folder.Parent = workspace
 	previewFolder = folder
 
-	currentPlotOriginCF = getPlotOriginCFrame()
-	currentBoundsCenter = computeEntryCenter(entries)
+	currentPlotOriginCF = getPlotSurfaceCFrame()
+	currentBoundsCenter, currentMinY = computeEntryBounds(entries)
 	local buildingParts = ReplicatedStorage:FindFirstChild("BuildingParts")
 	local templateLookup = {}
 	if buildingParts then
@@ -1580,7 +1585,7 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 	end
 
 	for i, item in ipairs(entries) do
-		local anchoredCF = getAnchoredCFrame(item, currentPlotOriginCF, currentBoundsCenter)
+		local anchoredCF = getAnchoredCFrame(item, currentPlotOriginCF, currentBoundsCenter, currentMinY)
 		local entryColor = item.props and item.props.Color or nil
 		local templateObj = templateLookup[item.block]
 		local previewObj
@@ -1609,8 +1614,7 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 		end
 	end
 
-	local pivotPos = (currentPlotOriginCF * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
-	ensureManualDraggers(pivotPos, function(deltaStuds)
+	ensureManualDraggers(getDraggerPivotPos(), function(deltaStuds)
 		nudgeOffset += deltaStuds
 		updatePreviewTransformsOnly(statusLabel)
 	end)
@@ -1639,7 +1643,7 @@ UserInputService.InputChanged:Connect(function(input)
 		local screenDelta = input.Position - activeAxisDrag.lastScreenPos
 		activeAxisDrag.lastScreenPos = input.Position
 
-		local pivotPos = (getPlotOriginCFrame() * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
+		local pivotPos = getDraggerPivotPos()
 		local dist = math.max((cam.CFrame.Position - pivotPos).Magnitude, 4)
 		local axisScreenVec3, onScreen = cam:WorldToViewportPoint(pivotPos + activeAxisDrag.axis * 10)
 		local originScreenVec3 = cam:WorldToViewportPoint(pivotPos)
@@ -2430,9 +2434,11 @@ local function runAutoBuild()
 	end
 
 	statusLabel.Text = string.format("Centering %d parts...", #entries)
-	local plotOriginCF = getPlotOriginCFrame(zonePart)
-	local boundsCenter = computeEntryCenter(entries)
+	local plotSurfaceCF = getPlotSurfaceCFrame(zonePart)
+	local boundsCenter, minY = computeEntryBounds(entries)
+	currentPlotOriginCF = plotSurfaceCF
 	currentBoundsCenter = boundsCenter
+	currentMinY = minY
 
 	local staticEntries = {}
 	local functionEntries = {}
@@ -2468,7 +2474,7 @@ local function runAutoBuild()
 
 	statusLabel.Text = string.format("Batch 1/4 Static (%d)...", #staticEntries)
 	local staticOk, staticFail = runConcurrentBatch(
-		staticEntries, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache,
+		staticEntries, buildTool, zonePart, plotSurfaceCF, boundsCenter, minY, blockCountCache,
 		function(done, total)
 			statusLabel.Text = string.format("B1 Static: %d/%d (%.1f/s)", done, total, formatSpeed(done))
 		end
@@ -2481,7 +2487,7 @@ local function runAutoBuild()
 		rollingRate = 0
 		statusLabel.Text = string.format("Batch 2/4 Function (%d)...", #functionEntries)
 		funcOk, funcFail = runConcurrentBatch(
-			functionEntries, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache,
+			functionEntries, buildTool, zonePart, plotSurfaceCF, boundsCenter, minY, blockCountCache,
 			function(done, total)
 				statusLabel.Text = string.format("B2 Func: %d/%d (%.1f/s)", done, total, formatSpeed(done))
 			end
@@ -2496,13 +2502,13 @@ local function runAutoBuild()
 	if autoBuildRunning and #entries > 0 then
 		local scaleTool = equipTool("ScalingTool")
 		statusLabel.Text = string.format("Batch 3/4 Props (%d)...", #entries)
-		applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
+		applyPropertiesBatch(entries, scaleTool, zone, plotSurfaceCF, boundsCenter, minY, sharedCache, statusLabel)
 	end
 
 	local appliedBindings = 0
 	if autoBuildRunning and #bindings > 0 then
 		statusLabel.Text = string.format("Batch 4/4 Bindings (%d)...", #bindings)
-		appliedBindings = applyBindingsBatch(bindings, entries, plotOriginCF, boundsCenter, zone, sharedCache)
+		appliedBindings = applyBindingsBatch(bindings, entries, plotSurfaceCF, boundsCenter, minY, zone, sharedCache)
 	end
 
 	local totalPlaced = staticOk + funcOk
