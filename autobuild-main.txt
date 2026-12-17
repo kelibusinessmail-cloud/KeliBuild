@@ -1,4 +1,4 @@
--- Auto Builder (Universal Format + Low-Lag Fast Preview + High-Detail 4-Batch Build)
+-- Auto Builder (70k+ Block Scale + Server-Paced Placement + Low-Lag Preview)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -10,12 +10,13 @@ local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 local blockData = player:WaitForChild("Data")
 
--- Tuning for High-Detail Builds & Low Lag
-local MAX_CONCURRENT_PLACE = 64
-local MAX_CONCURRENT_SCALE = 40
-local PROPERTY_YIELD_EVERY = 120
-local PLACE_TIMEOUT_SEC = 2.5
-local GRID_CELL_SIZE = 8
+-- Tuning for ~25/sec Server Rate Limit & 70k+ Block Builds
+local MAX_CONCURRENT_PLACE = 6
+local PLACE_PACING_SEC = 0.02
+local MAX_CONCURRENT_SCALE = 24
+local PROPERTY_YIELD_EVERY = 250
+local CACHE_YIELD_EVERY = 400
+local GRID_CELL_SIZE = 10
 
 -- State
 local autoBuildRunning = false
@@ -249,7 +250,7 @@ local function computeEntryCenter(entries)
 	end
 	local minX, minY, minZ = math.huge, math.huge, math.huge
 	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
-	for _, item in ipairs(entries) do
+	for i, item in ipairs(entries) do
 		local pos = item.cf.Position
 		if pos.X < minX then minX = pos.X end
 		if pos.Y < minY then minY = pos.Y end
@@ -257,6 +258,9 @@ local function computeEntryCenter(entries)
 		if pos.X > maxX then maxX = pos.X end
 		if pos.Y > maxY then maxY = pos.Y end
 		if pos.Z > maxZ then maxZ = pos.Z end
+		if i % 2500 == 0 then
+			RunService.Heartbeat:Wait()
+		end
 	end
 	return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
 end
@@ -298,7 +302,7 @@ local function getScalableObject(partOrModel)
 	return partOrModel
 end
 
--- Spatial Grid Bucket Cache for Fast High-Detail Lookup
+-- Spatial Grid Bucket Cache for High-Detail Lookup
 local function cellKeyFromPos(pos)
 	local cx = math.floor(pos.X / GRID_CELL_SIZE)
 	local cy = math.floor(pos.Y / GRID_CELL_SIZE)
@@ -306,7 +310,7 @@ local function cellKeyFromPos(pos)
 	return string.format("%d:%d:%d", cx, cy, cz)
 end
 
-local function buildCandidateCache(zone)
+local function buildCandidateCache(zone, statusLabel)
 	local byName = {}
 	local byCellAndName = {}
 	local roots = {}
@@ -318,6 +322,7 @@ local function buildCandidateCache(zone)
 		table.insert(roots, zone)
 	end
 
+	local scanned = 0
 	for _, root in ipairs(roots) do
 		for _, desc in ipairs(root:GetDescendants()) do
 			if desc:IsA("Model") or desc:IsA("BasePart") then
@@ -347,6 +352,14 @@ local function buildCandidateCache(zone)
 						cellMap[bName] = cellList
 					end
 					table.insert(cellList, rec)
+
+					scanned += 1
+					if scanned % CACHE_YIELD_EVERY == 0 then
+						if statusLabel then
+							statusLabel.Text = string.format("Indexing parts: %d...", scanned)
+						end
+						RunService.Heartbeat:Wait()
+					end
 				end
 			end
 		end
@@ -391,76 +404,70 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 		end
 	end
 
-	if bestObj then
-		return bestObj
-	end
-
-	local fallbackList = cache.byName[blockName]
-	if not fallbackList then return nil end
-	for _, entry in ipairs(fallbackList) do
-		local part = entry.part
-		if part and part.Parent then
-			local delta = part.Position - targetPos
-			local distSq = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
-			if distSq <= bestDistSq then
-				bestDistSq = distSq
-				bestObj = entry.obj
-			end
-		end
-	end
 	return bestObj
 end
 
--- High-Throughput Sliding-Window Batch Runner with Timeout Protection
-local function runConcurrentBatch(packets, buildTool, zonePart, onItemDone)
-	local total = #packets
+-- Server-Paced Sliding-Window Batch Runner (Prevents ~25/sec Server Queue Choke)
+local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache, onItemDone)
+	local total = #items
 	if total == 0 then return 0, 0 end
 	local rf = buildTool and buildTool:FindFirstChild("RF")
 	if not rf or not zonePart then
 		return 0, total
 	end
 
+	local zoneCF = zonePart.CFrame
 	local nextIndex = 1
 	local activeWorkers = 0
 	local finishedCount = 0
 	local okCount = 0
 	local failCount = 0
 	local lastReported = -1
-	local batchStartClock = os.clock()
 
 	local function spawnNext()
 		if not autoBuildRunning or nextIndex > total then
 			return
 		end
 
-		local pkt = packets[nextIndex]
+		local item = items[nextIndex]
 		nextIndex += 1
 		activeWorkers += 1
 
+		local bName = item.block
+		local ownedCount = blockCountCache[bName]
+		if ownedCount == nil then
+			ownedCount = getBlockCount(bName)
+			blockCountCache[bName] = ownedCount
+		end
+
+		local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
+		local relCF = zoneCF:ToObjectSpace(targetCF)
+		local countArg = ownedCount > 0 and ownedCount or 1
+		local anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true
+
 		task.spawn(function()
-			local settled = false
 			local ok, res = pcall(function()
 				return rf:InvokeServer(
-					pkt.block,
-					pkt.countArg,
+					bName,
+					countArg,
 					zonePart,
-					pkt.relCF,
-					pkt.anchored,
-					pkt.targetCF,
+					relCF,
+					anchored,
+					targetCF,
 					false
 				)
 			end)
-			if not settled then
-				settled = true
-				if ok and res ~= false then
-					okCount += 1
-				else
-					failCount += 1
-				end
-				finishedCount += 1
-				activeWorkers -= 1
-				spawnNext()
+			if ok and res ~= false then
+				okCount += 1
+			else
+				failCount += 1
 			end
+			finishedCount += 1
+			activeWorkers -= 1
+			if PLACE_PACING_SEC > 0 then
+				task.wait(PLACE_PACING_SEC)
+			end
+			spawnNext()
 		end)
 	end
 
@@ -475,16 +482,13 @@ local function runConcurrentBatch(packets, buildTool, zonePart, onItemDone)
 			lastReported = finishedCount
 			onItemDone(finishedCount, total)
 		end
-		if (os.clock() - batchStartClock) > (PLACE_TIMEOUT_SEC * math.max(1, math.ceil(total / MAX_CONCURRENT_PLACE))) then
-			break
-		end
 		RunService.Heartbeat:Wait()
 	end
 
-	local uncompleted = total - finishedCount
-	if uncompleted > 0 then
-		failCount += uncompleted
-		finishedCount = total
+	if not autoBuildRunning and nextIndex <= total then
+		local remaining = total - nextIndex + 1
+		failCount += remaining
+		finishedCount += remaining
 	end
 
 	if onItemDone then
@@ -494,19 +498,17 @@ local function runConcurrentBatch(packets, buildTool, zonePart, onItemDone)
 end
 
 -- Batch 3: Fast Properties & Bounded Scale Concurrency
-local function applyPropertiesBatch(allItems, scaleTool, zone, sharedCache)
-	if #allItems == 0 then return end
-	local cache = sharedCache or buildCandidateCache(zone)
+local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
+	local total = #entries
+	if total == 0 then return end
+	local cache = sharedCache or buildCandidateCache(zone, statusLabel)
 	local scaleRF = scaleTool and scaleTool:FindFirstChild("RF")
 	local activeScale = 0
-	local stepCounter = 0
 
-	for _, pkt in ipairs(allItems) do
+	for idx, item in ipairs(entries) do
 		if not autoBuildRunning then break end
-		stepCounter += 1
 
-		local item = pkt.item
-		local targetCF = pkt.targetCF
+		local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
 		local targetObj = findCachedBlockNear(cache, item.block, targetCF.Position, 6)
 		if targetObj then
 			local part = getTargetPart(targetObj)
@@ -554,7 +556,10 @@ local function applyPropertiesBatch(allItems, scaleTool, zone, sharedCache)
 			end
 		end
 
-		if stepCounter % PROPERTY_YIELD_EVERY == 0 then
+		if idx % PROPERTY_YIELD_EVERY == 0 then
+			if statusLabel then
+				statusLabel.Text = string.format("Batch 3/4 Props: %d/%d", idx, total)
+			end
 			RunService.Heartbeat:Wait()
 		end
 	end
@@ -833,6 +838,9 @@ local function normalizeUniversalBuild(rawData)
 		if item then
 			autoId += 1
 			table.insert(normalized, item)
+			if #normalized % 2500 == 0 then
+				RunService.Heartbeat:Wait()
+			end
 		end
 	end
 
@@ -1319,7 +1327,7 @@ local function updatePreviewTransformsOnly(statusLabel)
 			local anchoredCF = getAnchoredCFrame(rec.item, currentPlotOriginCF, currentBoundsCenter)
 			rec.lastCF = applyPreviewTransformToObject(rec.obj, anchoredCF, rec.item.size, rec.entryColor, false, rec.lastCF)
 		end
-		if idx % 250 == 0 then
+		if idx % 300 == 0 then
 			RunService.Heartbeat:Wait()
 		end
 	end
@@ -1399,7 +1407,7 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 			lastCF = anchoredCF,
 		})
 
-		if i % 200 == 0 then
+		if i % 250 == 0 then
 			RunService.Heartbeat:Wait()
 		end
 	end
@@ -2187,7 +2195,7 @@ local function setButtonState(running)
 	end
 end
 
--- High-Detail 4-Batch Build Execution
+-- 70k+ Block 4-Batch Build Execution
 local function runAutoBuild()
 	if selectedFile == "None" then
 		statusLabel.Text = "Status: No file selected"
@@ -2195,6 +2203,7 @@ local function runAutoBuild()
 		return
 	end
 
+	statusLabel.Text = "Loading build file..."
 	local entries, bindings = loadBuildData(selectedFile)
 	if not entries or #entries == 0 then
 		statusLabel.Text = "Status: Invalid or empty file"
@@ -2223,73 +2232,63 @@ local function runAutoBuild()
 		return
 	end
 
-	statusLabel.Text = string.format("Preparing %d parts...", #entries)
+	statusLabel.Text = string.format("Centering %d parts...", #entries)
 	local plotOriginCF = getPlotOriginCFrame()
 	local boundsCenter = computeEntryCenter(entries)
 	currentBoundsCenter = boundsCenter
 
-	local staticBatch = {}
-	local functionBatch = {}
-	local allItems = {}
-	local zoneCF = zonePart.CFrame
-	local blockCountCache = {}
-
-	for idx, item in ipairs(entries) do
-		local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
-		local bName = item.block
-		local ownedCount = blockCountCache[bName]
-		if ownedCount == nil then
-			ownedCount = getBlockCount(bName)
-			blockCountCache[bName] = ownedCount
-		end
-
-		local packet = {
-			item = item,
-			block = bName,
-			countArg = ownedCount > 0 and ownedCount or 1,
-			relCF = zoneCF:ToObjectSpace(targetCF),
-			anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true,
-			targetCF = targetCF,
-		}
-		table.insert(allItems, packet)
+	local staticEntries = {}
+	local functionEntries = {}
+	for i, item in ipairs(entries) do
 		if item.isFunction then
-			table.insert(functionBatch, packet)
+			table.insert(functionEntries, item)
 		else
-			table.insert(staticBatch, packet)
+			table.insert(staticEntries, item)
 		end
-
-		if idx % 350 == 0 then
+		if i % 4000 == 0 then
 			RunService.Heartbeat:Wait()
 		end
 	end
 
-	statusLabel.Text = string.format("Batch 1/4 Static (%d)...", #staticBatch)
-	local staticOk, staticFail = runConcurrentBatch(staticBatch, buildTool, zonePart, function(done, total)
-		statusLabel.Text = string.format("Batch 1/4 Static: %d/%d", done, total)
-	end)
+	local blockCountCache = {}
+	local startClock = os.clock()
+
+	statusLabel.Text = string.format("Batch 1/4 Static (%d)...", #staticEntries)
+	local staticOk, staticFail = runConcurrentBatch(
+		staticEntries, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache,
+		function(done, total)
+			local elapsed = math.max(os.clock() - startClock, 0.05)
+			local rate = done / elapsed
+			statusLabel.Text = string.format("B1 Static: %d/%d (%.1f/s)", done, total, rate)
+		end
+	)
 
 	local funcOk, funcFail = 0, 0
-	if autoBuildRunning then
-		statusLabel.Text = string.format("Batch 2/4 Function (%d)...", #functionBatch)
-		funcOk, funcFail = runConcurrentBatch(functionBatch, buildTool, zonePart, function(done, total)
-			statusLabel.Text = string.format("Batch 2/4 Function: %d/%d", done, total)
-		end)
+	if autoBuildRunning and #functionEntries > 0 then
+		statusLabel.Text = string.format("Batch 2/4 Function (%d)...", #functionEntries)
+		funcOk, funcFail = runConcurrentBatch(
+			functionEntries, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache,
+			function(done, total)
+				local elapsed = math.max(os.clock() - startClock, 0.05)
+				local rate = (staticOk + done) / elapsed
+				statusLabel.Text = string.format("B2 Func: %d/%d (%.1f/s)", done, total, rate)
+			end
+		)
 	end
 
 	local sharedCache = nil
-	if autoBuildRunning and (#allItems > 0 or #bindings > 0) then
-		statusLabel.Text = "Indexing placed parts..."
-		sharedCache = buildCandidateCache(zone)
+	if autoBuildRunning and (#entries > 0 or #bindings > 0) then
+		sharedCache = buildCandidateCache(zone, statusLabel)
 	end
 
-	if autoBuildRunning then
+	if autoBuildRunning and #entries > 0 then
 		local scaleTool = equipTool("ScalingTool")
-		statusLabel.Text = string.format("Batch 3/4 Properties (%d)...", #allItems)
-		applyPropertiesBatch(allItems, scaleTool, zone, sharedCache)
+		statusLabel.Text = string.format("Batch 3/4 Props (%d)...", #entries)
+		applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
 	end
 
 	local appliedBindings = 0
-	if autoBuildRunning then
+	if autoBuildRunning and #bindings > 0 then
 		statusLabel.Text = string.format("Batch 4/4 Bindings (%d)...", #bindings)
 		appliedBindings = applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone, sharedCache)
 	end
