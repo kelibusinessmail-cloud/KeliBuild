@@ -1,4 +1,4 @@
--- Auto Builder (Accurate Plot-Surface Positioning + High Blocks/Sec + Bound Function Blocks)
+-- KeliBuild (Universal Format + Bound Function Blocks + Plot-Surface Positioning + High-Speed 4-Batch Build + Redline UI)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -36,6 +36,12 @@ local selectedBlockEntry = "None"
 local selectedSourceZoneName = nil
 local saveFileNameInput = "ExportedPlot.Build"
 local buildFolderName = "BABFT_Builds"
+local searchQuery = ""
+
+local lastPlacedCount = 0
+local lastFailedCount = 0
+local lastBindingsCount = 0
+local progressRatio = 0
 
 local previewFolder = nil
 local draggerFolder = nil
@@ -345,9 +351,6 @@ local function computeEntryBounds(entries)
 	return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5), minY
 end
 
--- Accurate positioning:
--- * Plot-relative items: anchor directly on the target plot's top surface via ToWorldSpace
--- * External / raw-coordinate items: center XZ on the plot, rest bottom at Y = 0 above plot surface
 local function getAnchoredCFrame(item, plotSurfaceCF, boundsCenter, minY)
 	local transformCF = CFrame.new(nudgeOffset) * previewRotation
 
@@ -470,7 +473,6 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 	local cy = math.floor(targetPos.Y / GRID_CELL_SIZE)
 	local cz = math.floor(targetPos.Z / GRID_CELL_SIZE)
 
-	-- Fast path: check exact cell first
 	local exactMap = cache.byCellAndName[string.format("%d:%d:%d", cx, cy, cz)]
 	local exactList = exactMap and exactMap[blockName]
 	if exactList then
@@ -522,7 +524,11 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 	return bestObj
 end
 
--- High-Throughput Worker Pool Batch Runner (Precomputed CFrames + Accurate Plot Positioning)
+-- Forward UI hook set once UI is built
+local setProgressBar = function(_) end
+local refreshStatsSummary = function() end
+
+-- High-Throughput Worker Pool Batch Runner
 local function runConcurrentBatch(items, buildTool, zonePart, plotSurfaceCF, boundsCenter, minY, blockCountCache, onItemDone)
 	local total = #items
 	if total == 0 then return 0, 0 end
@@ -610,7 +616,7 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotSurfaceCF, bou
 	return okCount, failCount
 end
 
--- Batch 3: Properties & Scaling (High-Speed Bounded Concurrency)
+-- Batch 3: Properties & Scaling
 local function applyPropertiesBatch(entries, scaleTool, zone, plotSurfaceCF, boundsCenter, minY, sharedCache, statusLabel)
 	local total = #entries
 	if total == 0 then return end
@@ -1394,8 +1400,8 @@ local function loadBuildData(fileChoice, forceReload)
 	return entries, bindings
 end
 
--- Dynamic Block List From File
-local function getFileBlockList(fileChoice)
+-- Dynamic Block List From File (Filtered by Search Query)
+local function getFileBlockList(fileChoice, filterText)
 	local entries = loadBuildData(fileChoice)
 	if not entries or #entries == 0 then
 		return { "No blocks in file" }
@@ -1415,15 +1421,18 @@ local function getFileBlockList(fileChoice)
 	end
 	table.sort(names)
 
-	if #names == 0 then
-		return { "No blocks in file" }
-	end
-
+	local q = string.lower((filterText or ""):match("^%s*(.-)%s*$") or "")
 	local options = {}
 	for _, bName in ipairs(names) do
-		local needed = counts[bName]
-		local owned = getBlockCount(bName)
-		table.insert(options, string.format("%s — %d req (have %d)", bName, needed, owned))
+		if q == "" or string.find(string.lower(bName), q, 1, true) then
+			local needed = counts[bName]
+			local owned = getBlockCount(bName)
+			table.insert(options, string.format("%s — %d req (have %d)", bName, needed, owned))
+		end
+	end
+
+	if #options == 0 then
+		return { "No matching blocks" }
 	end
 	return options
 end
@@ -1515,14 +1524,14 @@ local function ensureManualDraggers(pivotPos, onDragDelta)
 
 	clearDraggers()
 	local folder = Instance.new("Folder")
-	folder.Name = "AutoBuilderDraggers"
+	folder.Name = "KeliBuildDraggers"
 	folder.Parent = workspace
 	draggerFolder = folder
 
 	local axes = {
-		{ name = "DragX", axis = Vector3.xAxis, color = Color3.fromRGB(220, 65, 65) },
-		{ name = "DragY", axis = Vector3.yAxis, color = Color3.fromRGB(65, 200, 95) },
-		{ name = "DragZ", axis = Vector3.zAxis, color = Color3.fromRGB(65, 130, 235) },
+		{ name = "DragX", axis = Vector3.xAxis, color = Color3.fromRGB(255, 42, 58) },
+		{ name = "DragY", axis = Vector3.yAxis, color = Color3.fromRGB(48, 215, 110) },
+		{ name = "DragZ", axis = Vector3.zAxis, color = Color3.fromRGB(56, 145, 255) },
 	}
 
 	for _, ax in ipairs(axes) do
@@ -1581,7 +1590,7 @@ local function updatePreviewTransformsOnly(statusLabel)
 
 	if statusLabel then
 		statusLabel.Text = string.format(
-			"Preview (%d) | Nudge: %.1f, %.1f, %.1f",
+			"Preview (%d) | Offset: %.1f, %.1f, %.1f",
 			#previewEntriesCache, nudgeOffset.X, nudgeOffset.Y, nudgeOffset.Z
 		)
 	end
@@ -1609,7 +1618,7 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 	end
 
 	local folder = Instance.new("Folder")
-	folder.Name = "AutoBuilderPreview"
+	folder.Name = "KeliBuildPreview"
 	folder.Parent = workspace
 	previewFolder = folder
 
@@ -1636,7 +1645,7 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 			local part = Instance.new("Part")
 			part.Name = "Preview_" .. tostring(item.block)
 			part.Material = Enum.Material.SmoothPlastic
-			part.Color = entryColor or Color3.fromRGB(120, 195, 255)
+			part.Color = entryColor or Color3.fromRGB(255, 52, 68)
 			applyPreviewTransformToObject(part, anchoredCF, item.size, entryColor, true, nil)
 			previewObj = part
 		end
@@ -1660,7 +1669,7 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 
 	if statusLabel then
 		statusLabel.Text = string.format(
-			"Preview (%d) | Nudge: %.1f, %.1f, %.1f",
+			"Preview (%d) | Offset: %.1f, %.1f, %.1f",
 			#entries, nudgeOffset.X, nudgeOffset.Y, nudgeOffset.Z
 		)
 	end
@@ -1708,85 +1717,270 @@ UserInputService.InputEnded:Connect(function(input)
 	end
 end)
 
--- UI
+-- REDLINE-INSPIRED UI ("KeliBuild")
 local playerGui = player:WaitForChild("PlayerGui")
-if playerGui:FindFirstChild("AutoBuilderMobileUI") then
-	playerGui.AutoBuilderMobileUI:Destroy()
+if playerGui:FindFirstChild("KeliBuildUI") then
+	playerGui.KeliBuildUI:Destroy()
 end
 
+local THEME = {
+	bgWindow = Color3.fromRGB(11, 12, 16),
+	bgSidebar = Color3.fromRGB(14, 15, 20),
+	bgCard = Color3.fromRGB(18, 19, 25),
+	bgCardAlt = Color3.fromRGB(23, 24, 32),
+	bgInput = Color3.fromRGB(20, 21, 28),
+	bgHover = Color3.fromRGB(32, 20, 25),
+	redPrimary = Color3.fromRGB(228, 28, 46),
+	redBright = Color3.fromRGB(255, 56, 74),
+	redDark = Color3.fromRGB(120, 14, 24),
+	redGlow = Color3.fromRGB(255, 32, 48),
+	strokeSubtle = Color3.fromRGB(42, 44, 56),
+	strokeRed = Color3.fromRGB(220, 32, 48),
+	textPrimary = Color3.fromRGB(246, 247, 252),
+	textSecondary = Color3.fromRGB(158, 163, 178),
+	textMuted = Color3.fromRGB(112, 118, 134),
+	greenStatus = Color3.fromRGB(36, 204, 108),
+	blueBadge = Color3.fromRGB(34, 136, 245),
+}
+
 local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "AutoBuilderMobileUI"
+screenGui.Name = "KeliBuildUI"
 screenGui.ResetOnSpawn = false
 screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 screenGui.Parent = playerGui
 
-local function corner(parent, radius)
+local function round(parent, radius)
 	local c = Instance.new("UICorner")
 	c.CornerRadius = UDim.new(0, radius)
 	c.Parent = parent
 	return c
 end
 
-local EXPANDED_SIZE = UDim2.new(0, 295, 0, 305)
-local COLLAPSED_SIZE = UDim2.new(0, 295, 0, 44)
+local function border(parent, color, thickness, transparency)
+	local s = Instance.new("UIStroke")
+	s.Color = color or THEME.strokeSubtle
+	s.Thickness = thickness or 1
+	s.Transparency = transparency or 0
+	s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	s.Parent = parent
+	return s
+end
+
+local function pad(parent, l, r, t, b)
+	local p = Instance.new("UIPadding")
+	p.PaddingLeft = UDim.new(0, l or 8)
+	p.PaddingRight = UDim.new(0, r or 8)
+	p.PaddingTop = UDim.new(0, t or 8)
+	p.PaddingBottom = UDim.new(0, b or 8)
+	p.Parent = parent
+	return p
+end
+
+local function makeSectionCard(parent, titleText, accentIcon, order, height)
+	local card = Instance.new("Frame")
+	card.Size = UDim2.new(1, 0, 0, height or 110)
+	card.BackgroundColor3 = THEME.bgCard
+	card.BorderSizePixel = 0
+	card.LayoutOrder = order or 1
+	card.Parent = parent
+	round(card, 10)
+	border(card, THEME.strokeSubtle, 1, 0.25)
+
+	local hdr = Instance.new("Frame")
+	hdr.Size = UDim2.new(1, -16, 0, 26)
+	hdr.Position = UDim2.new(0, 8, 0, 6)
+	hdr.BackgroundTransparency = 1
+	hdr.Parent = card
+
+	local icon = Instance.new("TextLabel")
+	icon.Size = UDim2.new(0, 18, 1, 0)
+	icon.BackgroundTransparency = 1
+	icon.Font = Enum.Font.GothamBold
+	icon.TextSize = 13
+	icon.TextColor3 = THEME.redBright
+	icon.Text = accentIcon or "▪"
+	icon.Parent = hdr
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -22, 1, 0)
+	lbl.Position = UDim2.new(0, 22, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 12.5
+	lbl.TextXAlignment = Enum.TextXAlignment.Left
+	lbl.TextColor3 = THEME.textPrimary
+	lbl.Text = titleText
+	lbl.Parent = hdr
+
+	local body = Instance.new("Frame")
+	body.Size = UDim2.new(1, -16, 1, -36)
+	body.Position = UDim2.new(0, 8, 0, 32)
+	body.BackgroundTransparency = 1
+	body.Parent = card
+
+	return card, body
+end
+
+-- Responsive window sizing for mobile & desktop
+local viewSize = camera and camera.ViewportSize or Vector2.new(1280, 720)
+local isCompact = viewSize.X < 620 or viewSize.Y < 500
+local EXPANDED_SIZE = isCompact
+	and UDim2.new(0, math.min(viewSize.X - 16, 370), 0, math.min(viewSize.Y - 24, 410))
+	or UDim2.new(0, 640, 0, 415)
+local COLLAPSED_SIZE = UDim2.new(0, EXPANDED_SIZE.X.Offset, 0, 46)
+
+local outerGlow = Instance.new("Frame")
+outerGlow.Name = "KeliBuildGlow"
+outerGlow.Size = UDim2.new(0, EXPANDED_SIZE.X.Offset + 6, 0, EXPANDED_SIZE.Y.Offset + 6)
+outerGlow.Position = UDim2.new(0.5, -(EXPANDED_SIZE.X.Offset + 6) * 0.5, 0.5, -(EXPANDED_SIZE.Y.Offset + 6) * 0.5)
+outerGlow.BackgroundColor3 = THEME.redGlow
+outerGlow.BackgroundTransparency = 0.78
+outerGlow.BorderSizePixel = 0
+outerGlow.Active = false
+outerGlow.Parent = screenGui
+round(outerGlow, 16)
 
 local mainFrame = Instance.new("Frame")
 mainFrame.Name = "MainFrame"
 mainFrame.Size = EXPANDED_SIZE
-mainFrame.Position = UDim2.new(0.5, -147, 0.14, 0)
-mainFrame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
+mainFrame.Position = UDim2.new(0.5, -EXPANDED_SIZE.X.Offset * 0.5, 0.5, -EXPANDED_SIZE.Y.Offset * 0.5)
+mainFrame.BackgroundColor3 = THEME.bgWindow
 mainFrame.BorderSizePixel = 0
 mainFrame.Active = true
+mainFrame.ClipsDescendants = true
 mainFrame.Parent = screenGui
-corner(mainFrame, 12)
+round(mainFrame, 14)
+border(mainFrame, THEME.strokeRed, 1.5, 0.05)
 
-local stroke = Instance.new("UIStroke")
-stroke.Color = Color3.fromRGB(65, 72, 88)
-stroke.Thickness = 1.5
-stroke.Parent = mainFrame
+local function syncGlowToWindow()
+	local w = mainFrame.Size.X.Offset
+	local h = mainFrame.Size.Y.Offset
+	outerGlow.Size = UDim2.new(0, w + 6, 0, h + 6)
+	outerGlow.Position = UDim2.new(
+		mainFrame.Position.X.Scale, mainFrame.Position.X.Offset - 3,
+		mainFrame.Position.Y.Scale, mainFrame.Position.Y.Offset - 3
+	)
+end
 
-local header = Instance.new("Frame")
-header.Name = "Header"
-header.Size = UDim2.new(1, 0, 0, 40)
-header.BackgroundColor3 = Color3.fromRGB(34, 38, 48)
-header.BorderSizePixel = 0
-header.Active = true
-header.Parent = mainFrame
-corner(header, 12)
+-- Top Header (Crown + KELIBUILD + Speed Lines + Search + Minimize/Close)
+local topBar = Instance.new("Frame")
+topBar.Name = "TopBar"
+topBar.Size = UDim2.new(1, 0, 0, 50)
+topBar.BackgroundColor3 = THEME.bgSidebar
+topBar.BorderSizePixel = 0
+topBar.Active = true
+topBar.Parent = mainFrame
 
-local titleLabel = Instance.new("TextLabel")
-titleLabel.Size = UDim2.new(1, -86, 1, 0)
-titleLabel.Position = UDim2.new(0, 12, 0, 0)
-titleLabel.BackgroundTransparency = 1
-titleLabel.Font = Enum.Font.GothamBold
-titleLabel.TextSize = 15
-titleLabel.TextXAlignment = Enum.TextXAlignment.Left
-titleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
-titleLabel.Text = "Auto Builder"
-titleLabel.Parent = header
+local topDivider = Instance.new("Frame")
+topDivider.Size = UDim2.new(1, 0, 0, 1)
+topDivider.Position = UDim2.new(0, 0, 1, -1)
+topDivider.BackgroundColor3 = THEME.strokeSubtle
+topDivider.BorderSizePixel = 0
+topDivider.Parent = topBar
 
-local refreshBtn = Instance.new("TextButton")
-refreshBtn.Size = UDim2.new(0, 32, 0, 28)
-refreshBtn.Position = UDim2.new(1, -72, 0.5, -14)
-refreshBtn.BackgroundColor3 = Color3.fromRGB(50, 56, 70)
-refreshBtn.Font = Enum.Font.GothamBold
-refreshBtn.TextSize = 14
-refreshBtn.TextColor3 = Color3.fromRGB(220, 228, 240)
-refreshBtn.Text = "↻"
-refreshBtn.Parent = header
-corner(refreshBtn, 7)
+-- Redline diagonal accent stripes in header
+for i, offsetX in ipairs({ 135, 147, 159 }) do
+	local stripe = Instance.new("Frame")
+	stripe.Size = UDim2.new(0, 5, 1.3, 0)
+	stripe.Position = UDim2.new(0, offsetX, 0, -6)
+	stripe.Rotation = 22
+	stripe.BackgroundColor3 = i == 2 and THEME.redBright or THEME.redPrimary
+	stripe.BackgroundTransparency = i == 2 and 0.25 or 0.55
+	stripe.BorderSizePixel = 0
+	stripe.Parent = topBar
+end
 
-local collapseBtn = Instance.new("TextButton")
-collapseBtn.Size = UDim2.new(0, 32, 0, 28)
-collapseBtn.Position = UDim2.new(1, -36, 0.5, -14)
-collapseBtn.BackgroundColor3 = Color3.fromRGB(50, 56, 70)
-collapseBtn.Font = Enum.Font.GothamBold
-collapseBtn.TextSize = 15
-collapseBtn.TextColor3 = Color3.fromRGB(220, 228, 240)
-collapseBtn.Text = "–"
-collapseBtn.Parent = header
-corner(collapseBtn, 7)
+local logoBadge = Instance.new("TextLabel")
+logoBadge.Size = UDim2.new(0, 34, 0, 34)
+logoBadge.Position = UDim2.new(0, 12, 0.5, -17)
+logoBadge.BackgroundTransparency = 1
+logoBadge.Font = Enum.Font.GothamBlack
+logoBadge.TextSize = 20
+logoBadge.TextColor3 = THEME.redBright
+logoBadge.Text = "♔"
+logoBadge.Parent = topBar
 
+local brandTitle = Instance.new("TextLabel")
+brandTitle.Size = UDim2.new(0, 130, 0, 22)
+brandTitle.Position = UDim2.new(0, 48, 0, 7)
+brandTitle.BackgroundTransparency = 1
+brandTitle.Font = Enum.Font.GothamBlack
+brandTitle.TextSize = 17
+brandTitle.TextXAlignment = Enum.TextXAlignment.Left
+brandTitle.TextColor3 = THEME.textPrimary
+brandTitle.Text = "KELIBUILD"
+brandTitle.Parent = topBar
+
+local brandSub = Instance.new("TextLabel")
+brandSub.Size = UDim2.new(0, 140, 0, 14)
+brandSub.Position = UDim2.new(0, 49, 0, 27)
+brandSub.BackgroundTransparency = 1
+brandSub.Font = Enum.Font.GothamMedium
+brandSub.TextSize = 9
+brandSub.TextXAlignment = Enum.TextXAlignment.Left
+brandSub.TextColor3 = THEME.textMuted
+brandSub.Text = "AUTO BUILDER ENGINE"
+brandSub.Parent = topBar
+
+local searchWidth = isCompact and 92 or 165
+local searchBoxHolder = Instance.new("Frame")
+searchBoxHolder.Size = UDim2.new(0, searchWidth, 0, 28)
+searchBoxHolder.Position = UDim2.new(1, -(searchWidth + 76), 0.5, -14)
+searchBoxHolder.BackgroundColor3 = THEME.bgInput
+searchBoxHolder.BorderSizePixel = 0
+searchBoxHolder.Parent = topBar
+round(searchBoxHolder, 14)
+border(searchBoxHolder, THEME.strokeSubtle, 1, 0.2)
+
+local searchIcon = Instance.new("TextLabel")
+searchIcon.Size = UDim2.new(0, 22, 1, 0)
+searchIcon.BackgroundTransparency = 1
+searchIcon.Font = Enum.Font.GothamBold
+searchIcon.TextSize = 11
+searchIcon.TextColor3 = THEME.textMuted
+searchIcon.Text = "🔍"
+searchIcon.Parent = searchBoxHolder
+
+local searchInput = Instance.new("TextBox")
+searchInput.Name = "SearchBox"
+searchInput.Size = UDim2.new(1, -26, 1, 0)
+searchInput.Position = UDim2.new(0, 24, 0, 0)
+searchInput.BackgroundTransparency = 1
+searchInput.Font = Enum.Font.Gotham
+searchInput.TextSize = 11
+searchInput.TextXAlignment = Enum.TextXAlignment.Left
+searchInput.TextColor3 = THEME.textPrimary
+searchInput.PlaceholderText = "Search..."
+searchInput.PlaceholderColor3 = THEME.textMuted
+searchInput.Text = ""
+searchInput.ClearTextOnFocus = false
+searchInput.Parent = searchBoxHolder
+
+local minimizeBtn = Instance.new("TextButton")
+minimizeBtn.Name = "MinimizeBtn"
+minimizeBtn.Size = UDim2.new(0, 28, 0, 28)
+minimizeBtn.Position = UDim2.new(1, -66, 0.5, -14)
+minimizeBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+minimizeBtn.BackgroundTransparency = 1
+minimizeBtn.Font = Enum.Font.GothamBold
+minimizeBtn.TextSize = 15
+minimizeBtn.TextColor3 = THEME.textSecondary
+minimizeBtn.Text = "–"
+minimizeBtn.Parent = topBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Name = "CloseBtn"
+closeBtn.Size = UDim2.new(0, 28, 0, 28)
+closeBtn.Position = UDim2.new(1, -34, 0.5, -14)
+closeBtn.BackgroundColor3 = Color3.fromRGB(0, 0, 0)
+closeBtn.BackgroundTransparency = 1
+closeBtn.Font = Enum.Font.GothamBold
+closeBtn.TextSize = 14
+closeBtn.TextColor3 = THEME.textSecondary
+closeBtn.Text = "✕"
+closeBtn.Parent = topBar
+
+-- Dragging support
 do
 	local dragging = false
 	local dragStart, startPos
@@ -1795,7 +1989,7 @@ do
 			or input.UserInputType == Enum.UserInputType.MouseButton1
 	end
 
-	header.InputBegan:Connect(function(input)
+	topBar.InputBegan:Connect(function(input)
 		if isPointer(input) then
 			dragging = true
 			dragStart = input.Position
@@ -1811,6 +2005,7 @@ do
 				startPos.X.Scale, startPos.X.Offset + delta.X,
 				startPos.Y.Scale, startPos.Y.Offset + delta.Y
 			)
+			syncGlowToWindow()
 		end
 	end)
 
@@ -1821,182 +2016,270 @@ do
 	end)
 end
 
-local tabBar = Instance.new("Frame")
-tabBar.Name = "TabBar"
-tabBar.Size = UDim2.new(1, -16, 0, 30)
-tabBar.Position = UDim2.new(0, 8, 0, 44)
-tabBar.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
-tabBar.BorderSizePixel = 0
-tabBar.Parent = mainFrame
-corner(tabBar, 8)
+-- Body Container (Left Sidebar + Right Main Content)
+local bodyFrame = Instance.new("Frame")
+bodyFrame.Name = "BodyFrame"
+bodyFrame.Size = UDim2.new(1, 0, 1, -50)
+bodyFrame.Position = UDim2.new(0, 0, 0, 50)
+bodyFrame.BackgroundTransparency = 1
+bodyFrame.Parent = mainFrame
 
-local tabLayout = Instance.new("UIListLayout")
-tabLayout.FillDirection = Enum.FillDirection.Horizontal
-tabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
-tabLayout.Padding = UDim.new(0, 4)
-tabLayout.Parent = tabBar
+local sidebarWidth = isCompact and 104 or 154
+local sidebar = Instance.new("Frame")
+sidebar.Name = "Sidebar"
+sidebar.Size = UDim2.new(0, sidebarWidth, 1, 0)
+sidebar.BackgroundColor3 = THEME.bgSidebar
+sidebar.BorderSizePixel = 0
+sidebar.Parent = bodyFrame
+
+local sidebarDivider = Instance.new("Frame")
+sidebarDivider.Size = UDim2.new(0, 1, 1, 0)
+sidebarDivider.Position = UDim2.new(1, -1, 0, 0)
+sidebarDivider.BackgroundColor3 = THEME.strokeSubtle
+sidebarDivider.BorderSizePixel = 0
+sidebarDivider.Parent = sidebar
+
+local navList = Instance.new("Frame")
+navList.Size = UDim2.new(1, -12, 1, -92)
+navList.Position = UDim2.new(0, 6, 0, 10)
+navList.BackgroundTransparency = 1
+navList.Parent = sidebar
+
+local navLayout = Instance.new("UIListLayout")
+navLayout.Padding = UDim.new(0, 5)
+navLayout.SortOrder = Enum.SortOrder.LayoutOrder
+navLayout.Parent = navList
+
+-- Bottom Version Card in Sidebar (matching reference v1.0.0 block)
+local versionCard = Instance.new("Frame")
+versionCard.Size = UDim2.new(1, -14, 0, 74)
+versionCard.Position = UDim2.new(0, 7, 1, -82)
+versionCard.BackgroundColor3 = THEME.bgCard
+versionCard.BorderSizePixel = 0
+versionCard.Parent = sidebar
+round(versionCard, 8)
+border(versionCard, THEME.strokeRed, 1, 0.35)
+
+local vTag = Instance.new("TextLabel")
+vTag.Size = UDim2.new(1, -10, 0, 16)
+vTag.Position = UDim2.new(0, 6, 0, 5)
+vTag.BackgroundTransparency = 1
+vTag.Font = Enum.Font.GothamBold
+vTag.TextSize = 11
+vTag.TextXAlignment = Enum.TextXAlignment.Left
+vTag.TextColor3 = THEME.redBright
+vTag.Text = "v1.0.0"
+vTag.Parent = versionCard
+
+local vDesc = Instance.new("TextLabel")
+vDesc.Size = UDim2.new(1, -10, 0, 44)
+vDesc.Position = UDim2.new(0, 6, 0, 22)
+vDesc.BackgroundTransparency = 1
+vDesc.Font = Enum.Font.Gotham
+vDesc.TextSize = 9.5
+vDesc.TextWrapped = true
+vDesc.TextXAlignment = Enum.TextXAlignment.Left
+vDesc.TextYAlignment = Enum.TextYAlignment.Top
+vDesc.TextColor3 = THEME.textSecondary
+vDesc.Text = "KeliBuild UI\nBound Blocks & Plots"
+vDesc.Parent = versionCard
+
+-- Right Content Area
+local rightArea = Instance.new("Frame")
+rightArea.Size = UDim2.new(1, -sidebarWidth, 1, 0)
+rightArea.Position = UDim2.new(0, sidebarWidth, 0, 0)
+rightArea.BackgroundTransparency = 1
+rightArea.Parent = bodyFrame
 
 local contentScroll = Instance.new("ScrollingFrame")
 contentScroll.Name = "ContentScroll"
-contentScroll.Size = UDim2.new(1, -16, 1, -110)
-contentScroll.Position = UDim2.new(0, 8, 0, 78)
+contentScroll.Size = UDim2.new(1, -16, 1, -40)
+contentScroll.Position = UDim2.new(0, 8, 0, 8)
 contentScroll.BackgroundTransparency = 1
 contentScroll.BorderSizePixel = 0
-contentScroll.ScrollBarThickness = 4
+contentScroll.ScrollBarThickness = 3
+contentScroll.ScrollBarImageColor3 = THEME.redPrimary
 contentScroll.ScrollingDirection = Enum.ScrollingDirection.Y
 contentScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-contentScroll.Parent = mainFrame
+contentScroll.Parent = rightArea
+
+-- Bottom Status & Progress Bar Strip
+local footerBar = Instance.new("Frame")
+footerBar.Size = UDim2.new(1, -16, 0, 28)
+footerBar.Position = UDim2.new(0, 8, 1, -32)
+footerBar.BackgroundColor3 = THEME.bgCard
+footerBar.BorderSizePixel = 0
+footerBar.Parent = rightArea
+round(footerBar, 7)
+border(footerBar, THEME.strokeSubtle, 1, 0.3)
+
+local footerFill = Instance.new("Frame")
+footerFill.Size = UDim2.new(0, 0, 1, 0)
+footerFill.BackgroundColor3 = THEME.redPrimary
+footerFill.BackgroundTransparency = 0.72
+footerFill.BorderSizePixel = 0
+footerFill.Parent = footerBar
+round(footerFill, 7)
 
 local statusLabel = Instance.new("TextLabel")
-statusLabel.Size = UDim2.new(1, -16, 0, 24)
-statusLabel.Position = UDim2.new(0, 8, 1, -28)
-statusLabel.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
-statusLabel.Font = Enum.Font.Gotham
-statusLabel.TextSize = 11
+statusLabel.Name = "StatusLabel"
+statusLabel.Size = UDim2.new(1, -14, 1, 0)
+statusLabel.Position = UDim2.new(0, 8, 0, 0)
+statusLabel.BackgroundTransparency = 1
+statusLabel.Font = Enum.Font.GothamMedium
+statusLabel.TextSize = 10.5
 statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-statusLabel.TextColor3 = Color3.fromRGB(175, 188, 210)
-statusLabel.Text = "Status: Idle"
-statusLabel.Parent = mainFrame
-corner(statusLabel, 7)
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextColor3 = THEME.textPrimary
+statusLabel.Text = "Status: Ready • KeliBuild v1.0.0"
+statusLabel.Parent = footerBar
 
-local collapsed = false
-collapseBtn.MouseButton1Click:Connect(function()
-	collapsed = not collapsed
-	tabBar.Visible = not collapsed
-	contentScroll.Visible = not collapsed
-	statusLabel.Visible = not collapsed
-	collapseBtn.Text = collapsed and "+" or "–"
-	mainFrame.Size = collapsed and COLLAPSED_SIZE or EXPANDED_SIZE
+setProgressBar = function(ratio)
+	local clamped = math.clamp(tonumber(ratio) or 0, 0, 1)
+	progressRatio = clamped
+	footerFill.Size = UDim2.new(clamped, 0, 1, 0)
+end
+
+-- Minimize & Close handlers
+local minimized = false
+minimizeBtn.MouseButton1Click:Connect(function()
+	minimized = not minimized
+	bodyFrame.Visible = not minimized
+	minimizeBtn.Text = minimized and "+" or "–"
+	mainFrame.Size = minimized and COLLAPSED_SIZE or EXPANDED_SIZE
+	syncGlowToWindow()
 end)
 
-local buildPage = Instance.new("Frame")
-buildPage.Name = "BuildPage"
-buildPage.Size = UDim2.new(1, -6, 0, 0)
-buildPage.BackgroundTransparency = 1
-buildPage.Visible = true
-buildPage.Parent = contentScroll
+closeBtn.MouseButton1Click:Connect(function()
+	autoBuildRunning = false
+	previewEnabled = false
+	clearPreview()
+	outerGlow:Destroy()
+	screenGui:Destroy()
+end)
 
-local buildLayout = Instance.new("UIListLayout")
-buildLayout.Padding = UDim.new(0, 7)
-buildLayout.SortOrder = Enum.SortOrder.LayoutOrder
-buildLayout.Parent = buildPage
-
-local previewPage = Instance.new("Frame")
-previewPage.Name = "PreviewPage"
-previewPage.Size = UDim2.new(1, -6, 0, 0)
-previewPage.BackgroundTransparency = 1
-previewPage.Visible = false
-previewPage.Parent = contentScroll
-
-local previewLayout = Instance.new("UIListLayout")
-previewLayout.Padding = UDim.new(0, 6)
-previewLayout.SortOrder = Enum.SortOrder.LayoutOrder
-previewLayout.Parent = previewPage
-
-local savePage = Instance.new("Frame")
-savePage.Name = "SavePage"
-savePage.Size = UDim2.new(1, -6, 0, 0)
-savePage.BackgroundTransparency = 1
-savePage.Visible = false
-savePage.Parent = contentScroll
-
-local saveLayout = Instance.new("UIListLayout")
-saveLayout.Padding = UDim.new(0, 7)
-saveLayout.SortOrder = Enum.SortOrder.LayoutOrder
-saveLayout.Parent = savePage
-
-local pages = {
-	Build = buildPage,
-	Preview = previewPage,
-	Save = savePage,
+-- Navigation Pages: Build, Preview, Export, Settings
+local pageNames = { "Build", "Preview", "Export", "Settings" }
+local pageIcons = {
+	Build = "🏠",
+	Preview = "📦",
+	Export = "💾",
+	Settings = "⚙",
 }
 
-local tabLayouts = {
-	Build = buildLayout,
-	Preview = previewLayout,
-	Save = saveLayout,
-}
+local pages = {}
+local pageLayouts = {}
+local navButtons = {}
+local navStrokes = {}
 
-local tabButtons = {}
+for idx, name in ipairs(pageNames) do
+	local pg = Instance.new("Frame")
+	pg.Name = name .. "Page"
+	pg.Size = UDim2.new(1, -4, 0, 0)
+	pg.BackgroundTransparency = 1
+	pg.Visible = (idx == 1)
+	pg.Parent = contentScroll
 
+	local lay = Instance.new("UIListLayout")
+	lay.Padding = UDim.new(0, 8)
+	lay.SortOrder = Enum.SortOrder.LayoutOrder
+	lay.Parent = pg
+
+	pages[name] = pg
+	pageLayouts[name] = lay
+
+	local btn = Instance.new("TextButton")
+	btn.Name = "Nav_" .. name
+	btn.Size = UDim2.new(1, 0, 0, 34)
+	btn.LayoutOrder = idx
+	btn.BackgroundColor3 = idx == 1 and THEME.redDark or THEME.bgSidebar
+	btn.BackgroundTransparency = idx == 1 and 0.25 or 1
+	btn.Font = Enum.Font.GothamBold
+	btn.TextSize = 12
+	btn.TextXAlignment = Enum.TextXAlignment.Left
+	btn.TextColor3 = idx == 1 and THEME.textPrimary or THEME.textSecondary
+	btn.Text = "  " .. (pageIcons[name] or "") .. "  " .. name
+	btn.Parent = navList
+	round(btn, 8)
+
+	local st = border(btn, THEME.redPrimary, 1, idx == 1 and 0.2 or 1)
+	navButtons[name] = btn
+	navStrokes[name] = st
+end
+
+local activeTabName = "Build"
 local function selectTab(tabName)
-	for name, page in pairs(pages) do
-		page.Visible = (name == tabName)
+	activeTabName = tabName
+	for name, pg in pairs(pages) do
+		pg.Visible = (name == tabName)
 	end
-	for name, btn in pairs(tabButtons) do
+	for name, btn in pairs(navButtons) do
 		local active = (name == tabName)
-		btn.BackgroundColor3 = active and Color3.fromRGB(62, 108, 185) or Color3.fromRGB(40, 45, 58)
-		btn.TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(190, 200, 220)
+		btn.BackgroundColor3 = active and THEME.redDark or THEME.bgSidebar
+		btn.BackgroundTransparency = active and 0.25 or 1
+		btn.TextColor3 = active and THEME.textPrimary or THEME.textSecondary
+		navStrokes[name].Transparency = active and 0.2 or 1
 	end
-	local activePage = pages[tabName]
-	local activeLayout = tabLayouts[tabName]
-	if activePage and activeLayout then
-		local h = activeLayout.AbsoluteContentSize.Y + 8
-		activePage.Size = UDim2.new(1, -6, 0, h)
+	local pg = pages[tabName]
+	local lay = pageLayouts[tabName]
+	if pg and lay then
+		local h = lay.AbsoluteContentSize.Y + 10
+		pg.Size = UDim2.new(1, -4, 0, h)
 		contentScroll.CanvasSize = UDim2.new(0, 0, 0, h + 6)
 	end
 end
 
-for idx, name in ipairs({ "Build", "Preview", "Save" }) do
-	local tBtn = Instance.new("TextButton")
-	tBtn.Name = "Tab_" .. name
-	tBtn.Size = UDim2.new(0.315, 0, 0, 24)
-	tBtn.Position = UDim2.new(0, 0, 0.5, -12)
-	tBtn.LayoutOrder = idx
-	tBtn.BackgroundColor3 = Color3.fromRGB(40, 45, 58)
-	tBtn.Font = Enum.Font.GothamBold
-	tBtn.TextSize = 11
-	tBtn.TextColor3 = Color3.fromRGB(190, 200, 220)
-	tBtn.Text = name
-	tBtn.Parent = tabBar
-	corner(tBtn, 6)
-	tabButtons[name] = tBtn
-
-	tBtn.MouseButton1Click:Connect(function()
+for _, name in ipairs(pageNames) do
+	navButtons[name].MouseButton1Click:Connect(function()
 		selectTab(name)
 	end)
 end
 
+-- Dropdown Component (Redline dark list with crimson highlight)
 local function makeDropdown(parent, labelText, options, initialValue, onSelect, order)
 	local holder = Instance.new("Frame")
 	holder.Size = UDim2.new(1, 0, 0, 52)
 	holder.BackgroundTransparency = 1
-	holder.LayoutOrder = order
-	holder.ZIndex = 10 - order
+	holder.LayoutOrder = order or 1
+	holder.ZIndex = 20 - (order or 1)
 	holder.Parent = parent
 
 	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, 0, 0, 16)
+	lbl.Size = UDim2.new(1, 0, 0, 15)
 	lbl.BackgroundTransparency = 1
 	lbl.Font = Enum.Font.GothamMedium
-	lbl.TextSize = 11
+	lbl.TextSize = 10.5
 	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.TextColor3 = Color3.fromRGB(165, 175, 195)
+	lbl.TextColor3 = THEME.textSecondary
 	lbl.Text = labelText
 	lbl.Parent = holder
 
 	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, 0, 0, 34)
-	btn.Position = UDim2.new(0, 0, 0, 18)
-	btn.BackgroundColor3 = Color3.fromRGB(38, 42, 54)
+	btn.Size = UDim2.new(1, 0, 0, 32)
+	btn.Position = UDim2.new(0, 0, 0, 17)
+	btn.BackgroundColor3 = THEME.bgInput
 	btn.Font = Enum.Font.GothamSemibold
-	btn.TextSize = 12
-	btn.TextColor3 = Color3.fromRGB(235, 240, 250)
+	btn.TextSize = 11
+	btn.TextColor3 = THEME.textPrimary
 	btn.TextTruncate = Enum.TextTruncate.AtEnd
-	btn.Text = tostring(initialValue) .. "  ▾"
+	btn.Text = "  " .. tostring(initialValue) .. "      ▾"
+	btn.TextXAlignment = Enum.TextXAlignment.Left
 	btn.Parent = holder
-	corner(btn, 7)
+	round(btn, 7)
+	border(btn, THEME.strokeSubtle, 1, 0.2)
 
 	local menu = Instance.new("ScrollingFrame")
-	menu.Size = UDim2.new(1, 0, 0, 110)
-	menu.Position = UDim2.new(0, 0, 0, 54)
-	menu.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
+	menu.Size = UDim2.new(1, 0, 0, 114)
+	menu.Position = UDim2.new(0, 0, 0, 51)
+	menu.BackgroundColor3 = THEME.bgCardAlt
 	menu.BorderSizePixel = 0
-	menu.ScrollBarThickness = 4
+	menu.ScrollBarThickness = 3
+	menu.ScrollBarImageColor3 = THEME.redPrimary
 	menu.Visible = false
-	menu.ZIndex = 30
+	menu.ZIndex = 45
 	menu.Parent = holder
-	corner(menu, 7)
+	round(menu, 7)
+	border(menu, THEME.strokeRed, 1, 0.25)
 
 	local menuLayout = Instance.new("UIListLayout")
 	menuLayout.SortOrder = Enum.SortOrder.LayoutOrder
@@ -2010,29 +2293,30 @@ local function makeDropdown(parent, labelText, options, initialValue, onSelect, 
 		end
 		for idx, opt in ipairs(newOpts) do
 			local itemBtn = Instance.new("TextButton")
-			itemBtn.Size = UDim2.new(1, 0, 0, 30)
-			itemBtn.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
-			itemBtn.BackgroundTransparency = 0.15
-			itemBtn.Font = Enum.Font.Gotham
-			itemBtn.TextSize = 11
-			itemBtn.TextColor3 = Color3.fromRGB(225, 232, 245)
+			itemBtn.Size = UDim2.new(1, 0, 0, 28)
+			itemBtn.BackgroundColor3 = idx == 1 and THEME.redPrimary or THEME.bgCardAlt
+			itemBtn.BackgroundTransparency = idx == 1 and 0.1 or 0.35
+			itemBtn.Font = idx == 1 and Enum.Font.GothamBold or Enum.Font.Gotham
+			itemBtn.TextSize = 10.5
+			itemBtn.TextColor3 = THEME.textPrimary
 			itemBtn.TextTruncate = Enum.TextTruncate.AtEnd
-			itemBtn.Text = tostring(opt)
+			itemBtn.TextXAlignment = Enum.TextXAlignment.Left
+			itemBtn.Text = "  " .. tostring(opt)
 			itemBtn.LayoutOrder = idx
-			itemBtn.ZIndex = 31
+			itemBtn.ZIndex = 46
 			itemBtn.Parent = menu
 
 			itemBtn.MouseButton1Click:Connect(function()
-				btn.Text = tostring(opt) .. "  ▾"
+				btn.Text = "  " .. tostring(opt) .. "      ▾"
 				menu.Visible = false
 				if onSelect then
 					onSelect(opt)
 				end
 			end)
 		end
-		menu.CanvasSize = UDim2.new(0, 0, 0, #newOpts * 30)
+		menu.CanvasSize = UDim2.new(0, 0, 0, #newOpts * 28)
 		if newSelected ~= nil then
-			btn.Text = tostring(newSelected) .. "  ▾"
+			btn.Text = "  " .. tostring(newSelected) .. "      ▾"
 		end
 	end
 
@@ -2043,99 +2327,231 @@ local function makeDropdown(parent, labelText, options, initialValue, onSelect, 
 
 	return {
 		setValue = function(val)
-			btn.Text = tostring(val) .. "  ▾"
+			btn.Text = "  " .. tostring(val) .. "      ▾"
 		end,
 		refresh = rebuildOptions,
 	}
 end
 
--- 1) BUILD TAB
+-- =========================================================================
+-- 1) BUILD PAGE
+-- =========================================================================
+local _, buildCardBody = makeSectionCard(pages.Build, "Build Control", "⚡", 1, 148)
+
 local fileList = getBuildFiles()
 selectedFile = fileList[1] or "None"
-local initialBlockOpts = getFileBlockList(selectedFile)
+local initialBlockOpts = getFileBlockList(selectedFile, searchQuery)
 selectedBlockEntry = initialBlockOpts[1] or "No blocks in file"
 
-local blockListDropdown = makeDropdown(buildPage, "Required Blocks", initialBlockOpts, selectedBlockEntry, function(choice)
+local blockListDropdown = makeDropdown(buildCardBody, "Required Blocks", initialBlockOpts, selectedBlockEntry, function(choice)
 	selectedBlockEntry = choice
 end, 2)
 
 local function syncBlockListFromFile(forceRebuildPreview)
-	local opts = getFileBlockList(selectedFile)
+	local opts = getFileBlockList(selectedFile, searchQuery)
 	selectedBlockEntry = opts[1] or "No blocks in file"
 	blockListDropdown.refresh(opts, selectedBlockEntry)
 	refreshPreview(statusLabel, forceRebuildPreview == true)
 end
 
-local fileDropdown = makeDropdown(buildPage, "Build File", fileList, selectedFile, function(choice)
+local fileDropdown = makeDropdown(buildCardBody, "Build File / Preset", fileList, selectedFile, function(choice)
 	selectedFile = choice
 	syncBlockListFromFile(true)
 end, 1)
 
+searchInput:GetPropertyChangedSignal("Text"):Connect(function()
+	searchQuery = searchInput.Text
+	local opts = getFileBlockList(selectedFile, searchQuery)
+	selectedBlockEntry = opts[1] or "No blocks in file"
+	blockListDropdown.refresh(opts, selectedBlockEntry)
+end)
+
+local _, actionCardBody = makeSectionCard(pages.Build, "Execution & Progress", "📊", 2, 118)
+
+local actionRow = Instance.new("Frame")
+actionRow.Size = UDim2.new(1, 0, 0, 34)
+actionRow.BackgroundTransparency = 1
+actionRow.Parent = actionCardBody
+
 local toggleBtn = Instance.new("TextButton")
 toggleBtn.Name = "StartStopAutoBuild"
-toggleBtn.Size = UDim2.new(1, 0, 0, 38)
-toggleBtn.BackgroundColor3 = Color3.fromRGB(42, 145, 95)
+toggleBtn.Size = UDim2.new(0.68, -4, 1, 0)
+toggleBtn.BackgroundColor3 = THEME.redPrimary
 toggleBtn.Font = Enum.Font.GothamBold
-toggleBtn.TextSize = 13
-toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+toggleBtn.TextSize = 12
+toggleBtn.TextColor3 = THEME.textPrimary
 toggleBtn.Text = "Start Build"
-toggleBtn.LayoutOrder = 3
-toggleBtn.Parent = buildPage
-corner(toggleBtn, 8)
+toggleBtn.Parent = actionRow
+round(toggleBtn, 7)
 
--- 2) PREVIEW TAB
+local quickPreviewBtn = Instance.new("TextButton")
+quickPreviewBtn.Size = UDim2.new(0.32, -4, 1, 0)
+quickPreviewBtn.Position = UDim2.new(0.68, 4, 0, 0)
+quickPreviewBtn.BackgroundColor3 = THEME.bgInput
+quickPreviewBtn.Font = Enum.Font.GothamBold
+quickPreviewBtn.TextSize = 11
+quickPreviewBtn.TextColor3 = THEME.textPrimary
+quickPreviewBtn.Text = "Preview"
+quickPreviewBtn.Parent = actionRow
+round(quickPreviewBtn, 7)
+border(quickPreviewBtn, THEME.strokeRed, 1, 0.35)
+
+local progHeader = Instance.new("Frame")
+progHeader.Size = UDim2.new(1, 0, 0, 18)
+progHeader.Position = UDim2.new(0, 0, 0, 42)
+progHeader.BackgroundTransparency = 1
+progHeader.Parent = actionCardBody
+
+local progTitle = Instance.new("TextLabel")
+progTitle.Size = UDim2.new(0.6, 0, 1, 0)
+progTitle.BackgroundTransparency = 1
+progTitle.Font = Enum.Font.GothamMedium
+progTitle.TextSize = 10.5
+progTitle.TextXAlignment = Enum.TextXAlignment.Left
+progTitle.TextColor3 = THEME.textSecondary
+progTitle.Text = "Build Progress"
+progTitle.Parent = progHeader
+
+local progPctLabel = Instance.new("TextLabel")
+progPctLabel.Size = UDim2.new(0.4, 0, 1, 0)
+progPctLabel.Position = UDim2.new(0.6, 0, 0, 0)
+progPctLabel.BackgroundTransparency = 1
+progPctLabel.Font = Enum.Font.GothamBold
+progPctLabel.TextSize = 10.5
+progPctLabel.TextXAlignment = Enum.TextXAlignment.Right
+progPctLabel.TextColor3 = THEME.textPrimary
+progPctLabel.Text = "0%"
+progPctLabel.Parent = progHeader
+
+local progTrack = Instance.new("Frame")
+progTrack.Size = UDim2.new(1, 0, 0, 12)
+progTrack.Position = UDim2.new(0, 0, 0, 62)
+progTrack.BackgroundColor3 = THEME.bgInput
+progTrack.BorderSizePixel = 0
+progTrack.Parent = actionCardBody
+round(progTrack, 6)
+border(progTrack, THEME.strokeSubtle, 1, 0.3)
+
+local progFill = Instance.new("Frame")
+progFill.Size = UDim2.new(0, 0, 1, 0)
+progFill.BackgroundColor3 = THEME.redBright
+progFill.BorderSizePixel = 0
+progFill.Parent = progTrack
+round(progFill, 6)
+
+-- Badges & Status Strip (matching reference Badges & Status card)
+local badgeRow = Instance.new("Frame")
+badgeRow.Size = UDim2.new(1, 0, 0, 22)
+badgeRow.Position = UDim2.new(0, 0, 1, -22)
+badgeRow.BackgroundTransparency = 1
+badgeRow.Parent = actionCardBody
+
+local function makePill(parent, text, dotColor, bgCol, xScale, wScale)
+	local pill = Instance.new("Frame")
+	pill.Size = UDim2.new(wScale, -3, 1, 0)
+	pill.Position = UDim2.new(xScale, 0, 0, 0)
+	pill.BackgroundColor3 = bgCol or THEME.bgInput
+	pill.BorderSizePixel = 0
+	pill.Parent = parent
+	round(pill, 11)
+	border(pill, dotColor, 1, 0.35)
+
+	local dot = Instance.new("Frame")
+	dot.Size = UDim2.new(0, 7, 0, 7)
+	dot.Position = UDim2.new(0, 7, 0.5, -3.5)
+	dot.BackgroundColor3 = dotColor
+	dot.BorderSizePixel = 0
+	dot.Parent = pill
+	round(dot, 4)
+
+	local lbl = Instance.new("TextLabel")
+	lbl.Size = UDim2.new(1, -20, 1, 0)
+	lbl.Position = UDim2.new(0, 18, 0, 0)
+	lbl.BackgroundTransparency = 1
+	lbl.Font = Enum.Font.GothamBold
+	lbl.TextSize = 9.5
+	lbl.TextTruncate = Enum.TextTruncate.AtEnd
+	lbl.TextColor3 = THEME.textPrimary
+	lbl.Text = text
+	lbl.Parent = pill
+	return lbl
+end
+
+local pillPlaced = makePill(badgeRow, "Placed: 0", THEME.greenStatus, THEME.bgInput, 0, 0.36)
+local pillFail = makePill(badgeRow, "Fail: 0", THEME.redBright, THEME.bgInput, 0.36, 0.30)
+local pillBind = makePill(badgeRow, "Bind: 0", THEME.blueBadge, THEME.bgInput, 0.66, 0.34)
+
+refreshStatsSummary = function()
+	pillPlaced.Text = string.format("Placed: %d", lastPlacedCount)
+	pillFail.Text = string.format("Fail: %d", lastFailedCount)
+	pillBind.Text = string.format("Bind: %d", lastBindingsCount)
+end
+
+local origSetProgress = setProgressBar
+setProgressBar = function(ratio)
+	origSetProgress(ratio)
+	local clamped = math.clamp(tonumber(ratio) or 0, 0, 1)
+	progFill.Size = UDim2.new(clamped, 0, 1, 0)
+	progPctLabel.Text = string.format("%d%%", math.floor(clamped * 100 + 0.5))
+end
+
+-- =========================================================================
+-- 2) PREVIEW PAGE (Ghost Preview + Axis Draggers + Nudge + Rotation)
+-- =========================================================================
+local _, prevCardBody = makeSectionCard(pages.Preview, "Ghost Preview & Offset", "📦", 1, 148)
+
 local previewToggleBtn = Instance.new("TextButton")
 previewToggleBtn.Name = "PreviewButton"
 previewToggleBtn.Size = UDim2.new(1, 0, 0, 30)
-previewToggleBtn.BackgroundColor3 = Color3.fromRGB(55, 105, 175)
+previewToggleBtn.BackgroundColor3 = THEME.redPrimary
 previewToggleBtn.Font = Enum.Font.GothamBold
-previewToggleBtn.TextSize = 12
-previewToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-previewToggleBtn.Text = "Toggle Preview (Draggers)"
-previewToggleBtn.LayoutOrder = 1
-previewToggleBtn.Parent = previewPage
-corner(previewToggleBtn, 7)
+previewToggleBtn.TextSize = 11.5
+previewToggleBtn.TextColor3 = THEME.textPrimary
+previewToggleBtn.Text = "Toggle Preview (Axis Draggers)"
+previewToggleBtn.Parent = prevCardBody
+round(previewToggleBtn, 7)
 
 local nudgeGrid = Instance.new("Frame")
-nudgeGrid.Size = UDim2.new(1, 0, 0, 50)
+nudgeGrid.Size = UDim2.new(1, 0, 0, 52)
+nudgeGrid.Position = UDim2.new(0, 0, 0, 36)
 nudgeGrid.BackgroundTransparency = 1
-nudgeGrid.LayoutOrder = 2
-nudgeGrid.Parent = previewPage
+nudgeGrid.Parent = prevCardBody
 
 local gridLayout = Instance.new("UIGridLayout")
-gridLayout.CellSize = UDim2.new(0.32, 0, 0, 23)
+gridLayout.CellSize = UDim2.new(0.32, 0, 0, 24)
 gridLayout.CellPadding = UDim2.new(0.02, 0, 0, 4)
 gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
 gridLayout.Parent = nudgeGrid
 
 local nudgeAmountRow = Instance.new("Frame")
 nudgeAmountRow.Size = UDim2.new(1, 0, 0, 24)
+nudgeAmountRow.Position = UDim2.new(0, 0, 1, -24)
 nudgeAmountRow.BackgroundTransparency = 1
-nudgeAmountRow.LayoutOrder = 3
-nudgeAmountRow.Parent = previewPage
+nudgeAmountRow.Parent = prevCardBody
 
 local nudgeLbl = Instance.new("TextLabel")
-nudgeLbl.Size = UDim2.new(0.52, 0, 1, 0)
+nudgeLbl.Size = UDim2.new(0.55, 0, 1, 0)
 nudgeLbl.BackgroundTransparency = 1
 nudgeLbl.Font = Enum.Font.GothamMedium
 nudgeLbl.TextSize = 11
 nudgeLbl.TextXAlignment = Enum.TextXAlignment.Left
-nudgeLbl.TextColor3 = Color3.fromRGB(175, 188, 210)
-nudgeLbl.Text = "Nudge Step"
+nudgeLbl.TextColor3 = THEME.textSecondary
+nudgeLbl.Text = "Nudge Step (studs)"
 nudgeLbl.Parent = nudgeAmountRow
 
 local nudgeBox = Instance.new("TextBox")
 nudgeBox.Name = "NudgeAmountBox"
-nudgeBox.Size = UDim2.new(0.48, 0, 1, 0)
-nudgeBox.Position = UDim2.new(0.52, 0, 0, 0)
-nudgeBox.BackgroundColor3 = Color3.fromRGB(40, 45, 58)
+nudgeBox.Size = UDim2.new(0.45, 0, 1, 0)
+nudgeBox.Position = UDim2.new(0.55, 0, 0, 0)
+nudgeBox.BackgroundColor3 = THEME.bgInput
 nudgeBox.Font = Enum.Font.GothamSemibold
 nudgeBox.TextSize = 11
-nudgeBox.TextColor3 = Color3.fromRGB(240, 245, 255)
+nudgeBox.TextColor3 = THEME.textPrimary
 nudgeBox.Text = tostring(nudgeAmount)
 nudgeBox.ClearTextOnFocus = false
 nudgeBox.Parent = nudgeAmountRow
-corner(nudgeBox, 6)
+round(nudgeBox, 6)
+border(nudgeBox, THEME.strokeSubtle, 1, 0.25)
 
 nudgeBox.FocusLost:Connect(function()
 	local parsed = tonumber(nudgeBox.Text)
@@ -2155,7 +2571,7 @@ local function applyNudge(deltaVec)
 		refreshPreview(statusLabel, false)
 	else
 		statusLabel.Text = string.format(
-			"Nudge: %.1f, %.1f, %.1f",
+			"Offset: %.1f, %.1f, %.1f",
 			nudgeOffset.X, nudgeOffset.Y, nudgeOffset.Z
 		)
 	end
@@ -2174,59 +2590,62 @@ for _, spec in ipairs(nudgeSpecs) do
 	local nBtn = Instance.new("TextButton")
 	nBtn.Name = "Nudge_" .. spec.label
 	nBtn.LayoutOrder = spec.order
-	nBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 68)
+	nBtn.BackgroundColor3 = THEME.bgInput
 	nBtn.Font = Enum.Font.GothamSemibold
-	nBtn.TextSize = 11
-	nBtn.TextColor3 = Color3.fromRGB(230, 238, 250)
+	nBtn.TextSize = 10.5
+	nBtn.TextColor3 = THEME.textPrimary
 	nBtn.Text = spec.label
 	nBtn.Parent = nudgeGrid
-	corner(nBtn, 6)
+	round(nBtn, 6)
+	border(nBtn, THEME.strokeSubtle, 1, 0.25)
 
 	nBtn.MouseButton1Click:Connect(function()
 		applyNudge(spec.vec)
 	end)
 end
 
+local _, rotCardBody = makeSectionCard(pages.Preview, "Rotation & Reset", "🔄", 2, 114)
+
 local rotGrid = Instance.new("Frame")
-rotGrid.Size = UDim2.new(1, 0, 0, 50)
+rotGrid.Size = UDim2.new(1, 0, 0, 52)
 rotGrid.BackgroundTransparency = 1
-rotGrid.LayoutOrder = 4
-rotGrid.Parent = previewPage
+rotGrid.Parent = rotCardBody
 
 local rotGridLayout = Instance.new("UIGridLayout")
-rotGridLayout.CellSize = UDim2.new(0.49, 0, 0, 23)
+rotGridLayout.CellSize = UDim2.new(0.49, 0, 0, 24)
 rotGridLayout.CellPadding = UDim2.new(0.02, 0, 0, 4)
 rotGridLayout.SortOrder = Enum.SortOrder.LayoutOrder
 rotGridLayout.Parent = rotGrid
 
 local rotStepRow = Instance.new("Frame")
 rotStepRow.Size = UDim2.new(1, 0, 0, 24)
+rotStepRow.Position = UDim2.new(0, 0, 1, -24)
 rotStepRow.BackgroundTransparency = 1
-rotStepRow.LayoutOrder = 5
-rotStepRow.Parent = previewPage
+rotStepRow.Parent = rotCardBody
 
 local rotStepLbl = Instance.new("TextLabel")
-rotStepLbl.Size = UDim2.new(0.52, 0, 1, 0)
+rotStepLbl.Size = UDim2.new(0.55, 0, 1, 0)
 rotStepLbl.BackgroundTransparency = 1
 rotStepLbl.Font = Enum.Font.GothamMedium
 rotStepLbl.TextSize = 11
 rotStepLbl.TextXAlignment = Enum.TextXAlignment.Left
-rotStepLbl.TextColor3 = Color3.fromRGB(175, 188, 210)
+rotStepLbl.TextColor3 = THEME.textSecondary
 rotStepLbl.Text = "Rotate Step (deg)"
 rotStepLbl.Parent = rotStepRow
 
 local rotStepBox = Instance.new("TextBox")
 rotStepBox.Name = "RotateStepBox"
-rotStepBox.Size = UDim2.new(0.48, 0, 1, 0)
-rotStepBox.Position = UDim2.new(0.52, 0, 0, 0)
-rotStepBox.BackgroundColor3 = Color3.fromRGB(40, 45, 58)
+rotStepBox.Size = UDim2.new(0.45, 0, 1, 0)
+rotStepBox.Position = UDim2.new(0.55, 0, 0, 0)
+rotStepBox.BackgroundColor3 = THEME.bgInput
 rotStepBox.Font = Enum.Font.GothamSemibold
 rotStepBox.TextSize = 11
-rotStepBox.TextColor3 = Color3.fromRGB(240, 245, 255)
+rotStepBox.TextColor3 = THEME.textPrimary
 rotStepBox.Text = tostring(rotateStepDeg)
 rotStepBox.ClearTextOnFocus = false
 rotStepBox.Parent = rotStepRow
-corner(rotStepBox, 6)
+round(rotStepBox, 6)
+border(rotStepBox, THEME.strokeSubtle, 1, 0.25)
 
 rotStepBox.FocusLost:Connect(function()
 	local parsed = tonumber(rotStepBox.Text)
@@ -2261,34 +2680,44 @@ for _, spec in ipairs(rotSpecs) do
 	local rBtn = Instance.new("TextButton")
 	rBtn.Name = "Rot_" .. string.gsub(spec.label, "%s+", "")
 	rBtn.LayoutOrder = spec.order
-	rBtn.BackgroundColor3 = Color3.fromRGB(54, 52, 74)
+	rBtn.BackgroundColor3 = THEME.bgInput
 	rBtn.Font = Enum.Font.GothamSemibold
-	rBtn.TextSize = 11
-	rBtn.TextColor3 = Color3.fromRGB(230, 238, 250)
+	rBtn.TextSize = 10.5
+	rBtn.TextColor3 = THEME.textPrimary
 	rBtn.Text = spec.label
 	rBtn.Parent = rotGrid
-	corner(rBtn, 6)
+	round(rBtn, 6)
+	border(rBtn, THEME.strokeSubtle, 1, 0.25)
 
 	rBtn.MouseButton1Click:Connect(function()
 		applyRotate(spec.yaw, spec.pitch)
 	end)
 end
 
-previewToggleBtn.MouseButton1Click:Connect(function()
+local function togglePreviewState()
 	previewEnabled = not previewEnabled
 	if previewEnabled then
 		previewToggleBtn.Text = "Hide Preview"
-		previewToggleBtn.BackgroundColor3 = Color3.fromRGB(165, 95, 35)
+		previewToggleBtn.BackgroundColor3 = THEME.redDark
+		quickPreviewBtn.Text = "Hide"
 		refreshPreview(statusLabel, true)
 	else
-		previewToggleBtn.Text = "Toggle Preview (Draggers)"
-		previewToggleBtn.BackgroundColor3 = Color3.fromRGB(55, 105, 175)
+		previewToggleBtn.Text = "Toggle Preview (Axis Draggers)"
+		previewToggleBtn.BackgroundColor3 = THEME.redPrimary
+		quickPreviewBtn.Text = "Preview"
 		clearPreview()
 		statusLabel.Text = "Status: Preview hidden"
 	end
-end)
+end
 
--- 3) SAVE TAB
+previewToggleBtn.MouseButton1Click:Connect(togglePreviewState)
+quickPreviewBtn.MouseButton1Click:Connect(togglePreviewState)
+
+-- =========================================================================
+-- 3) EXPORT PAGE (Plot Export + Bound Function Blocks)
+-- =========================================================================
+local _, exportCardBody = makeSectionCard(pages.Export, "Export Plot & Bindings", "💾", 1, 166)
+
 local function getOtherPlotNames()
 	local otherZones = getAllZones(true)
 	if #otherZones > 0 then
@@ -2312,41 +2741,42 @@ end
 local otherPlotList = getOtherPlotNames()
 selectedSourceZoneName = otherPlotList[1]
 
-local sourcePlotDropdown = makeDropdown(savePage, "Target Plot", otherPlotList, selectedSourceZoneName, function(choice)
+local sourcePlotDropdown = makeDropdown(exportCardBody, "Source Plot Zone", otherPlotList, selectedSourceZoneName, function(choice)
 	selectedSourceZoneName = choice
 	if choice and choice ~= "No plot zones found" then
 		saveFileNameInput = choice .. ".Build"
 	end
 end, 1)
 
-local saveNameHolder = Instance.new("Frame")
-saveNameHolder.Size = UDim2.new(1, 0, 0, 50)
-saveNameHolder.BackgroundTransparency = 1
-saveNameHolder.LayoutOrder = 2
-saveNameHolder.Parent = savePage
+local saveNameRow = Instance.new("Frame")
+saveNameRow.Size = UDim2.new(1, 0, 0, 46)
+saveNameRow.Position = UDim2.new(0, 0, 0, 56)
+saveNameRow.BackgroundTransparency = 1
+saveNameRow.Parent = exportCardBody
 
 local saveNameLbl = Instance.new("TextLabel")
-saveNameLbl.Size = UDim2.new(1, 0, 0, 16)
+saveNameLbl.Size = UDim2.new(1, 0, 0, 15)
 saveNameLbl.BackgroundTransparency = 1
 saveNameLbl.Font = Enum.Font.GothamMedium
-saveNameLbl.TextSize = 11
+saveNameLbl.TextSize = 10.5
 saveNameLbl.TextXAlignment = Enum.TextXAlignment.Left
-saveNameLbl.TextColor3 = Color3.fromRGB(165, 175, 195)
-saveNameLbl.Text = "File Name"
-saveNameLbl.Parent = saveNameHolder
+saveNameLbl.TextColor3 = THEME.textSecondary
+saveNameLbl.Text = "Output File Name (.Build)"
+saveNameLbl.Parent = saveNameRow
 
 local saveNameBox = Instance.new("TextBox")
 saveNameBox.Name = "SaveFileNameBox"
-saveNameBox.Size = UDim2.new(1, 0, 0, 32)
-saveNameBox.Position = UDim2.new(0, 0, 0, 18)
-saveNameBox.BackgroundColor3 = Color3.fromRGB(38, 42, 54)
+saveNameBox.Size = UDim2.new(1, 0, 0, 29)
+saveNameBox.Position = UDim2.new(0, 0, 0, 17)
+saveNameBox.BackgroundColor3 = THEME.bgInput
 saveNameBox.Font = Enum.Font.GothamSemibold
 saveNameBox.TextSize = 11
-saveNameBox.TextColor3 = Color3.fromRGB(235, 240, 250)
+saveNameBox.TextColor3 = THEME.textPrimary
 saveNameBox.Text = saveFileNameInput
 saveNameBox.ClearTextOnFocus = false
-saveNameBox.Parent = saveNameHolder
-corner(saveNameBox, 7)
+saveNameBox.Parent = saveNameRow
+round(saveNameBox, 7)
+border(saveNameBox, THEME.strokeSubtle, 1, 0.25)
 
 saveNameBox.FocusLost:Connect(function()
 	if saveNameBox.Text ~= "" then
@@ -2358,15 +2788,15 @@ end)
 
 local savePlotBtn = Instance.new("TextButton")
 savePlotBtn.Name = "SavePlotButton"
-savePlotBtn.Size = UDim2.new(1, 0, 0, 34)
-savePlotBtn.BackgroundColor3 = Color3.fromRGB(62, 118, 195)
+savePlotBtn.Size = UDim2.new(1, 0, 0, 32)
+savePlotBtn.Position = UDim2.new(0, 0, 1, -32)
+savePlotBtn.BackgroundColor3 = THEME.redPrimary
 savePlotBtn.Font = Enum.Font.GothamBold
-savePlotBtn.TextSize = 12
-savePlotBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-savePlotBtn.Text = "Save Plot"
-savePlotBtn.LayoutOrder = 3
-savePlotBtn.Parent = savePage
-corner(savePlotBtn, 7)
+savePlotBtn.TextSize = 11.5
+savePlotBtn.TextColor3 = THEME.textPrimary
+savePlotBtn.Text = "Export Plot (.Build + Bindings)"
+savePlotBtn.Parent = exportCardBody
+round(savePlotBtn, 7)
 
 savePlotBtn.MouseButton1Click:Connect(function()
 	if typeof(writefile) ~= "function" then
@@ -2401,11 +2831,43 @@ savePlotBtn.MouseButton1Click:Connect(function()
 		selectedFile = rawName
 		fileDropdown.refresh(fileList, selectedFile)
 		syncBlockListFromFile(true)
-		statusLabel.Text = string.format("Saved %d parts (%d bind) to %s", count, #(payload.Bindings or {}), rawName)
+		statusLabel.Text = string.format("Saved %d parts (%d bind) → %s", count, #(payload.Bindings or {}), rawName)
 	else
 		statusLabel.Text = "Status: Failed writing " .. rawName
 	end
 end)
+
+-- =========================================================================
+-- 4) SETTINGS PAGE (Refresh & Reset Transform)
+-- =========================================================================
+local _, settingsCardBody = makeSectionCard(pages.Settings, "KeliBuild Tools", "⚙", 1, 92)
+
+local settingsRow = Instance.new("Frame")
+settingsRow.Size = UDim2.new(1, 0, 0, 34)
+settingsRow.BackgroundTransparency = 1
+settingsRow.Parent = settingsCardBody
+
+local refreshBtn = Instance.new("TextButton")
+refreshBtn.Size = UDim2.new(0.49, -2, 1, 0)
+refreshBtn.BackgroundColor3 = THEME.redPrimary
+refreshBtn.Font = Enum.Font.GothamBold
+refreshBtn.TextSize = 11
+refreshBtn.TextColor3 = THEME.textPrimary
+refreshBtn.Text = "↻ Refresh Plots & Files"
+refreshBtn.Parent = settingsRow
+round(refreshBtn, 7)
+
+local resetTransformBtn = Instance.new("TextButton")
+resetTransformBtn.Size = UDim2.new(0.49, -2, 1, 0)
+resetTransformBtn.Position = UDim2.new(0.51, 2, 0, 0)
+resetTransformBtn.BackgroundColor3 = THEME.bgInput
+resetTransformBtn.Font = Enum.Font.GothamBold
+resetTransformBtn.TextSize = 11
+resetTransformBtn.TextColor3 = THEME.textPrimary
+resetTransformBtn.Text = "Reset Offset & Rot"
+resetTransformBtn.Parent = settingsRow
+round(resetTransformBtn, 7)
+border(resetTransformBtn, THEME.strokeSubtle, 1, 0.25)
 
 refreshBtn.MouseButton1Click:Connect(function()
 	invalidateBuildCache(nil)
@@ -2421,17 +2883,26 @@ refreshBtn.MouseButton1Click:Connect(function()
 		selectedSourceZoneName = otherPlotList[1]
 	end
 	sourcePlotDropdown.refresh(otherPlotList, selectedSourceZoneName)
-	statusLabel.Text = "Status: Refreshed plots & files"
+	statusLabel.Text = "Status: Refreshed plots & build files"
+end)
+
+resetTransformBtn.MouseButton1Click:Connect(function()
+	nudgeOffset = Vector3.zero
+	previewRotation = CFrame.identity
+	if previewEnabled then
+		refreshPreview(statusLabel, false)
+	end
+	statusLabel.Text = "Status: Offset & rotation reset to zero"
 end)
 
 local function setButtonState(running)
 	autoBuildRunning = running
 	if running then
 		toggleBtn.Text = "Stop Build"
-		toggleBtn.BackgroundColor3 = Color3.fromRGB(190, 58, 68)
+		toggleBtn.BackgroundColor3 = THEME.redDark
 	else
 		toggleBtn.Text = "Start Build"
-		toggleBtn.BackgroundColor3 = Color3.fromRGB(42, 145, 95)
+		toggleBtn.BackgroundColor3 = THEME.redPrimary
 	end
 end
 
@@ -2443,6 +2914,7 @@ local function runAutoBuild()
 		return
 	end
 
+	setProgressBar(0.05)
 	statusLabel.Text = "Loading build file..."
 	local entries, bindings = loadBuildData(selectedFile)
 	if not entries or #entries == 0 then
@@ -2494,6 +2966,7 @@ local function runAutoBuild()
 	local lastWindowClock = startClock
 	local lastWindowDone = 0
 	local rollingRate = 0
+	local totalItems = math.max(#entries, 1)
 
 	local function formatSpeed(doneCount)
 		local now = os.clock()
@@ -2508,10 +2981,12 @@ local function runAutoBuild()
 		return rollingRate
 	end
 
+	setProgressBar(0.1)
 	statusLabel.Text = string.format("Batch 1/4 Static (%d)...", #staticEntries)
 	local staticOk, staticFail = runConcurrentBatch(
 		staticEntries, buildTool, zonePart, plotSurfaceCF, boundsCenter, minY, blockCountCache,
 		function(done, total)
+			setProgressBar(0.1 + 0.55 * (done / math.max(total, 1)))
 			statusLabel.Text = string.format("B1 Static: %d/%d (%.1f/s)", done, total, formatSpeed(done))
 		end
 	)
@@ -2525,6 +3000,7 @@ local function runAutoBuild()
 		funcOk, funcFail = runConcurrentBatch(
 			functionEntries, buildTool, zonePart, plotSurfaceCF, boundsCenter, minY, blockCountCache,
 			function(done, total)
+				setProgressBar(0.65 + 0.15 * (done / math.max(total, 1)))
 				statusLabel.Text = string.format("B2 Func: %d/%d (%.1f/s)", done, total, formatSpeed(done))
 			end
 		)
@@ -2532,30 +3008,36 @@ local function runAutoBuild()
 
 	local sharedCache = nil
 	if autoBuildRunning and (#entries > 0 or #bindings > 0) then
+		setProgressBar(0.82)
 		sharedCache = buildCandidateCache(zone, statusLabel)
 	end
 
 	if autoBuildRunning and #entries > 0 then
 		local scaleTool = equipTool("ScalingTool")
+		setProgressBar(0.86)
 		statusLabel.Text = string.format("Batch 3/4 Props (%d)...", #entries)
 		applyPropertiesBatch(entries, scaleTool, zone, plotSurfaceCF, boundsCenter, minY, sharedCache, statusLabel)
 	end
 
 	local appliedBindings = 0
 	if autoBuildRunning and #bindings > 0 then
+		setProgressBar(0.95)
 		statusLabel.Text = string.format("Batch 4/4 Bindings (%d)...", #bindings)
 		appliedBindings = applyBindingsBatch(bindings, entries, plotSurfaceCF, boundsCenter, minY, zone, sharedCache)
 	end
 
-	local totalPlaced = staticOk + funcOk
-	local totalFailed = staticFail + funcFail
+	lastPlacedCount = staticOk + funcOk
+	lastFailedCount = staticFail + funcFail
+	lastBindingsCount = appliedBindings
+	refreshStatsSummary()
 
 	if not autoBuildRunning then
-		statusLabel.Text = string.format("Stopped (%d ok, %d fail)", totalPlaced, totalFailed)
+		statusLabel.Text = string.format("Stopped (%d ok, %d fail)", lastPlacedCount, lastFailedCount)
 	else
+		setProgressBar(1)
 		statusLabel.Text = string.format(
 			"Done: %d placed, %d fail, %d bind",
-			totalPlaced, totalFailed, appliedBindings
+			lastPlacedCount, lastFailedCount, lastBindingsCount
 		)
 	end
 	setButtonState(false)
