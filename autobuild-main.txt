@@ -1,4 +1,4 @@
--- Auto Builder (Universal Format + Low-Lag Fast Preview + Concurrent 4-Batch Build)
+-- Auto Builder (Universal Format + Low-Lag Fast Preview + High-Detail 4-Batch Build)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -10,7 +10,14 @@ local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 local blockData = player:WaitForChild("Data")
 
--- State --
+-- Tuning for High-Detail Builds & Low Lag
+local MAX_CONCURRENT_PLACE = 64
+local MAX_CONCURRENT_SCALE = 40
+local PROPERTY_YIELD_EVERY = 120
+local PLACE_TIMEOUT_SEC = 2.5
+local GRID_CELL_SIZE = 8
+
+-- State
 local autoBuildRunning = false
 local previewEnabled = false
 local nudgeAmount = 2
@@ -19,17 +26,19 @@ local nudgeOffset = Vector3.zero
 local previewRotation = CFrame.identity
 local currentBoundsCenter = Vector3.zero
 local currentPlotOriginCF = CFrame.identity
+
 local selectedFile = "None"
 local selectedBlockEntry = "None"
 local selectedSourceZoneName = nil
 local saveFileNameInput = "ExportedPlot.Build"
 local buildFolderName = "BABFT_Builds"
+
 local previewFolder = nil
 local draggerFolder = nil
 local draggerHandles = {}
 local previewEntriesCache = {}
-local activeAxisDrag = nil
 local parsedBuildCache = {}
+local activeAxisDrag = nil
 local lastDragUpdateClock = 0
 
 local FUNCTION_BLOCK_KEYWORDS = {
@@ -116,7 +125,7 @@ local builtInBuilds = {
 	end)(),
 }
 
--- Character & Tool Helpers --
+-- Character & Tool Helpers
 local function getCharacter()
 	return player.Character
 end
@@ -157,18 +166,17 @@ local function equipTool(toolName)
 		pcall(function()
 			humanoid:EquipTool(tool)
 		end)
-		for _ = 1, 5 do
+		for _ = 1, 4 do
 			if char:FindFirstChild(toolName) then
 				break
 			end
-			task.wait(0.01)
+			RunService.Heartbeat:Wait()
 		end
 	end
-
 	return char:FindFirstChild(toolName) or tool
 end
 
--- Zone, Plot Anchor & Block Helpers --
+-- Zone, Plot Anchor & Block Helpers
 local function getBlockCount(name)
 	if type(name) ~= "string" or name == "" then return 0 end
 	local item = blockData:FindFirstChild(name)
@@ -188,7 +196,6 @@ local function getPlayerZone()
 	local zoneName = tostring(player.TeamColor) .. "Zone"
 	local zone = workspace:FindFirstChild(zoneName)
 	if zone then return zone end
-
 	for _, v in ipairs(workspace:GetChildren()) do
 		local tc = v:FindFirstChild("TeamColor")
 		if tc and tc.Value == player.TeamColor then
@@ -229,7 +236,6 @@ local function getPlotOriginCFrame()
 		local topY = zonePart.Size.Y * 0.5
 		return zonePart.CFrame * CFrame.new(0, topY + 1, 0)
 	end
-
 	local hrp = getHRP()
 	if hrp then
 		return CFrame.new(hrp.Position)
@@ -241,10 +247,8 @@ local function computeEntryCenter(entries)
 	if not entries or #entries == 0 then
 		return Vector3.zero
 	end
-
 	local minX, minY, minZ = math.huge, math.huge, math.huge
 	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
-
 	for _, item in ipairs(entries) do
 		local pos = item.cf.Position
 		if pos.X < minX then minX = pos.X end
@@ -254,7 +258,6 @@ local function computeEntryCenter(entries)
 		if pos.Y > maxY then maxY = pos.Y end
 		if pos.Z > maxZ then maxZ = pos.Z end
 	end
-
 	return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
 end
 
@@ -295,8 +298,17 @@ local function getScalableObject(partOrModel)
 	return partOrModel
 end
 
+-- Spatial Grid Bucket Cache for Fast High-Detail Lookup
+local function cellKeyFromPos(pos)
+	local cx = math.floor(pos.X / GRID_CELL_SIZE)
+	local cy = math.floor(pos.Y / GRID_CELL_SIZE)
+	local cz = math.floor(pos.Z / GRID_CELL_SIZE)
+	return string.format("%d:%d:%d", cx, cy, cz)
+end
+
 local function buildCandidateCache(zone)
 	local byName = {}
+	local byCellAndName = {}
 	local roots = {}
 	local blocksFolder = workspace:FindFirstChild("Blocks")
 	if blocksFolder then
@@ -311,29 +323,81 @@ local function buildCandidateCache(zone)
 			if desc:IsA("Model") or desc:IsA("BasePart") then
 				local anchorPart = getTargetPart(desc)
 				if anchorPart then
-					local list = byName[desc.Name]
-					if not list then
-						list = {}
-						byName[desc.Name] = list
-					end
-					table.insert(list, {
+					local rec = {
 						obj = getScalableObject(desc),
 						part = anchorPart,
-					})
+					}
+					local bName = desc.Name
+					local list = byName[bName]
+					if not list then
+						list = {}
+						byName[bName] = list
+					end
+					table.insert(list, rec)
+
+					local cKey = cellKeyFromPos(anchorPart.Position)
+					local cellMap = byCellAndName[cKey]
+					if not cellMap then
+						cellMap = {}
+						byCellAndName[cKey] = cellMap
+					end
+					local cellList = cellMap[bName]
+					if not cellList then
+						cellList = {}
+						cellMap[bName] = cellList
+					end
+					table.insert(cellList, rec)
 				end
 			end
 		end
 	end
-	return byName
+
+	return {
+		byName = byName,
+		byCellAndName = byCellAndName,
+	}
 end
 
-local function findCachedBlockNear(cacheByName, blockName, targetPos, maxDist)
-	local list = cacheByName[blockName]
-	if not list then return nil end
-
+local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
+	if not cache or not blockName or blockName == "" then return nil end
+	local maxDistSq = (maxDist or 6) ^ 2
 	local bestObj = nil
-	local bestDistSq = (maxDist or 6) ^ 2
-	for _, entry in ipairs(list) do
+	local bestDistSq = maxDistSq
+
+	local cx = math.floor(targetPos.X / GRID_CELL_SIZE)
+	local cy = math.floor(targetPos.Y / GRID_CELL_SIZE)
+	local cz = math.floor(targetPos.Z / GRID_CELL_SIZE)
+	local step = math.max(1, math.ceil((maxDist or 6) / GRID_CELL_SIZE))
+
+	for dx = -step, step do
+		for dy = -step, step do
+			for dz = -step, step do
+				local cellMap = cache.byCellAndName[string.format("%d:%d:%d", cx + dx, cy + dy, cz + dz)]
+				local cellList = cellMap and cellMap[blockName]
+				if cellList then
+					for _, entry in ipairs(cellList) do
+						local part = entry.part
+						if part and part.Parent then
+							local delta = part.Position - targetPos
+							local distSq = delta.X * delta.X + delta.Y * delta.Y + delta.Z * delta.Z
+							if distSq <= bestDistSq then
+								bestDistSq = distSq
+								bestObj = entry.obj
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+
+	if bestObj then
+		return bestObj
+	end
+
+	local fallbackList = cache.byName[blockName]
+	if not fallbackList then return nil end
+	for _, entry in ipairs(fallbackList) do
 		local part = entry.part
 		if part and part.Parent then
 			local delta = part.Position - targetPos
@@ -347,131 +411,167 @@ local function findCachedBlockNear(cacheByName, blockName, targetPos, maxDist)
 	return bestObj
 end
 
--- Concurrent Batch Runner (All-at-Once Burst, Low-Lag Completion Wait) --
+-- High-Throughput Sliding-Window Batch Runner with Timeout Protection
 local function runConcurrentBatch(packets, buildTool, zonePart, onItemDone)
 	local total = #packets
 	if total == 0 then return 0, 0 end
-
 	local rf = buildTool and buildTool:FindFirstChild("RF")
 	if not rf or not zonePart then
 		return 0, total
 	end
 
-	local completed = 0
+	local nextIndex = 1
+	local activeWorkers = 0
+	local finishedCount = 0
 	local okCount = 0
 	local failCount = 0
+	local lastReported = -1
+	local batchStartClock = os.clock()
 
-	for _, pkt in ipairs(packets) do
-		if not autoBuildRunning then
-			completed += 1
-			failCount += 1
-			continue
+	local function spawnNext()
+		if not autoBuildRunning or nextIndex > total then
+			return
 		end
 
-		local item = pkt.item
-		local targetCF = pkt.targetCF
-		local relCF = zonePart.CFrame:ToObjectSpace(targetCF)
-		local anchorVal = (item.props and type(item.props.Anchored) == "boolean")
-			and item.props.Anchored
-			or true
-		local count = getBlockCount(item.block)
+		local pkt = packets[nextIndex]
+		nextIndex += 1
+		activeWorkers += 1
 
 		task.spawn(function()
+			local settled = false
 			local ok, res = pcall(function()
 				return rf:InvokeServer(
-					item.block,
-					count > 0 and count or 1,
+					pkt.block,
+					pkt.countArg,
 					zonePart,
-					relCF,
-					anchorVal,
-					targetCF,
+					pkt.relCF,
+					pkt.anchored,
+					pkt.targetCF,
 					false
 				)
 			end)
-			if ok and res ~= false then
-				okCount += 1
-			else
-				failCount += 1
+			if not settled then
+				settled = true
+				if ok and res ~= false then
+					okCount += 1
+				else
+					failCount += 1
+				end
+				finishedCount += 1
+				activeWorkers -= 1
+				spawnNext()
 			end
-			completed += 1
 		end)
 	end
 
-	local lastReported = -1
-	while completed < total do
-		if onItemDone and completed ~= lastReported then
-			lastReported = completed
-			onItemDone(completed, total)
+	local initialCount = math.min(MAX_CONCURRENT_PLACE, total)
+	for _ = 1, initialCount do
+		if not autoBuildRunning then break end
+		spawnNext()
+	end
+
+	while finishedCount < total and (autoBuildRunning or activeWorkers > 0) do
+		if onItemDone and finishedCount ~= lastReported then
+			lastReported = finishedCount
+			onItemDone(finishedCount, total)
+		end
+		if (os.clock() - batchStartClock) > (PLACE_TIMEOUT_SEC * math.max(1, math.ceil(total / MAX_CONCURRENT_PLACE))) then
+			break
 		end
 		RunService.Heartbeat:Wait()
 	end
+
+	local uncompleted = total - finishedCount
+	if uncompleted > 0 then
+		failCount += uncompleted
+		finishedCount = total
+	end
+
 	if onItemDone then
 		onItemDone(total, total)
 	end
-
 	return okCount, failCount
 end
 
--- Batch 3: Properties & Scaling (All-at-Once Burst) --
-local function applyPropertiesBatch(allItems, scaleTool, zone)
+-- Batch 3: Fast Properties & Bounded Scale Concurrency
+local function applyPropertiesBatch(allItems, scaleTool, zone, sharedCache)
 	if #allItems == 0 then return end
-	local cache = buildCandidateCache(zone)
+	local cache = sharedCache or buildCandidateCache(zone)
 	local scaleRF = scaleTool and scaleTool:FindFirstChild("RF")
+	local activeScale = 0
+	local stepCounter = 0
 
 	for _, pkt in ipairs(allItems) do
 		if not autoBuildRunning then break end
+		stepCounter += 1
+
 		local item = pkt.item
 		local targetCF = pkt.targetCF
 		local targetObj = findCachedBlockNear(cache, item.block, targetCF.Position, 6)
 		if targetObj then
 			local part = getTargetPart(targetObj)
-			local props = item.props or {}
+			local props = item.props
 
 			if typeof(item.size) == "Vector3" and scaleRF then
 				if not part or (part.Size - item.size).Magnitude > 0.001 then
-					task.spawn(function()
-						pcall(function()
-							scaleRF:InvokeServer(targetObj, item.size, targetCF)
+					while activeScale >= MAX_CONCURRENT_SCALE and autoBuildRunning do
+						RunService.Heartbeat:Wait()
+					end
+					if autoBuildRunning then
+						activeScale += 1
+						task.spawn(function()
+							pcall(function()
+								scaleRF:InvokeServer(targetObj, item.size, targetCF)
+							end)
+							activeScale -= 1
 						end)
-					end)
+					end
 				end
 			end
 
-			if part then
+			if part and props then
 				if typeof(props.Color) == "Color3" and part.Color ~= props.Color then
-					pcall(function() part.Color = props.Color end)
+					part.Color = props.Color
 				end
 				if type(props.Anchored) == "boolean" and part.Anchored ~= props.Anchored then
-					pcall(function() part.Anchored = props.Anchored end)
+					part.Anchored = props.Anchored
 				end
 				if type(props.Transparency) == "number" then
 					local clamped = math.clamp(props.Transparency, 0, 1)
 					if math.abs(part.Transparency - clamped) > 0.001 then
-						pcall(function() part.Transparency = clamped end)
+						part.Transparency = clamped
 					end
 				end
 				if type(props.CanCollide) == "boolean" and part.CanCollide ~= props.CanCollide then
-					pcall(function() part.CanCollide = props.CanCollide end)
+					part.CanCollide = props.CanCollide
 				end
 				if type(props.CastShadow) == "boolean" and part.CastShadow ~= props.CastShadow then
-					pcall(function() part.CastShadow = props.CastShadow end)
+					part.CastShadow = props.CastShadow
 				end
 				if typeof(props.Material) == "EnumItem" and props.Material.EnumType == Enum.Material and part.Material ~= props.Material then
-					pcall(function() part.Material = props.Material end)
+					part.Material = props.Material
 				end
 			end
 		end
+
+		if stepCounter % PROPERTY_YIELD_EVERY == 0 then
+			RunService.Heartbeat:Wait()
+		end
+	end
+
+	while activeScale > 0 do
+		RunService.Heartbeat:Wait()
 	end
 end
 
--- Batch 4: Bindings (All-at-Once) --
-local function applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone)
+-- Batch 4: Bindings Using Spatial Cache
+local function applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone, sharedCache)
 	if type(bindings) ~= "table" or #bindings == 0 then
 		return 0
 	end
-
-	local cache = buildCandidateCache(zone)
+	local cache = sharedCache or buildCandidateCache(zone)
 	local applied = 0
+	local pivotPos = (plotOriginCF * CFrame.new(boundsCenter)).Position + nudgeOffset
 
 	for _, bind in ipairs(bindings) do
 		if not autoBuildRunning then break end
@@ -479,33 +579,25 @@ local function applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone)
 			local bName = tostring(bind.Block or bind.block or bind.BlockName or bind.Name or "")
 			local bPos = bind.Position or bind.pos or bind.p or bind.Origin
 			local targetCF = nil
-
-			if typeof(bPos) == "Vector3" then
-				local rotatedLocal = previewRotation:VectorToWorldSpace(bPos - boundsCenter)
-				local pivotPos = (plotOriginCF * CFrame.new(boundsCenter)).Position + nudgeOffset
-				targetCF = CFrame.new(pivotPos + rotatedLocal) * previewRotation
-			elseif type(bPos) == "table" and #bPos >= 3 then
-				local rawPos = Vector3.new(tonumber(bPos[1]) or 0, tonumber(bPos[2]) or 0, tonumber(bPos[3]) or 0)
-				local rotatedLocal = previewRotation:VectorToWorldSpace(rawPos - boundsCenter)
-				local pivotPos = (plotOriginCF * CFrame.new(boundsCenter)).Position + nudgeOffset
-				targetCF = CFrame.new(pivotPos + rotatedLocal) * previewRotation
+			if typeof(bPos) == "Vector3" or (type(bPos) == "table" and #bPos >= 3) then
+				local rawPos = typeof(bPos) == "Vector3" and bPos
+					or Vector3.new(tonumber(bPos[1]) or 0, tonumber(bPos[2]) or 0, tonumber(bPos[3]) or 0)
+				targetCF = CFrame.new(pivotPos + previewRotation:VectorToWorldSpace(rawPos - boundsCenter)) * previewRotation
 			end
 
 			local targetObj = nil
 			if targetCF and bName ~= "" then
 				targetObj = findCachedBlockNear(cache, bName, targetCF.Position, 8)
 			end
-			if not targetObj and bName ~= "" and cache[bName] and cache[bName][1] then
-				targetObj = cache[bName][1].obj
+			if not targetObj and bName ~= "" and cache.byName[bName] and cache.byName[bName][1] then
+				targetObj = cache.byName[bName][1].obj
 			end
 
 			if targetObj then
 				for k, v in pairs(bind) do
 					if k ~= "Block" and k ~= "block" and k ~= "BlockName" and k ~= "Name"
 						and k ~= "Position" and k ~= "pos" and k ~= "p" and k ~= "Origin" then
-						pcall(function()
-							targetObj:SetAttribute("Binding_" .. tostring(k), v)
-						end)
+						targetObj:SetAttribute("Binding_" .. tostring(k), v)
 					end
 				end
 				applied += 1
@@ -515,7 +607,7 @@ local function applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone)
 	return applied
 end
 
--- Universal Format Parsers & Normalizers --
+-- Universal Format Parsers & Normalizers
 local function pickField(tbl, keys)
 	if type(tbl) ~= "table" then return nil end
 	for _, key in ipairs(keys) do
@@ -539,12 +631,8 @@ local function pickField(tbl, keys)
 end
 
 local function parseBoolFlexible(val)
-	if type(val) == "boolean" then
-		return val
-	end
-	if type(val) == "number" then
-		return val ~= 0
-	end
+	if type(val) == "boolean" then return val end
+	if type(val) == "number" then return val ~= 0 end
 	if type(val) == "string" then
 		local s = string.lower(val:match("^%s*(.-)%s*$") or "")
 		if s == "true" or s == "1" or s == "yes" or s == "on" then
@@ -557,12 +645,8 @@ local function parseBoolFlexible(val)
 end
 
 local function parseCsv3(val)
-	if typeof(val) == "Vector3" then
-		return val
-	end
-	if typeof(val) == "CFrame" then
-		return val.Position
-	end
+	if typeof(val) == "Vector3" then return val end
+	if typeof(val) == "CFrame" then return val.Position end
 	if type(val) == "string" then
 		local cleaned = val:gsub("^[Vv]ector3%.new%s*%(", ""):gsub("%)$", ""):gsub("[%(%)%[%]]", "")
 		local parts = string.split(cleaned, ",")
@@ -600,27 +684,26 @@ local function parseVec3WithAxisFallback(tbl, val, xKeys, yKeys, zKeys)
 end
 
 local function parseColorCl(val)
-	if typeof(val) == "Color3" then
-		return val
-	end
+	if typeof(val) == "Color3" then return val end
 	if type(val) == "string" then
 		local trimmed = val:match("^%s*(.-)%s*$") or ""
 		local hex = trimmed:match("^#?(%x%x%x%x%x%x)$")
 		if hex then
-			local r = tonumber(hex:sub(1, 2), 16) or 255
-			local g = tonumber(hex:sub(3, 4), 16) or 255
-			local b = tonumber(hex:sub(5, 6), 16) or 255
-			return Color3.fromRGB(r, g, b)
+			return Color3.fromRGB(
+				tonumber(hex:sub(1, 2), 16) or 255,
+				tonumber(hex:sub(3, 4), 16) or 255,
+				tonumber(hex:sub(5, 6), 16) or 255
+			)
 		end
 		local b3 = trimmed:match("^#?(%x%x%x)$")
 		if b3 then
-			local r = tonumber(b3:sub(1, 1) .. b3:sub(1, 1), 16) or 255
-			local g = tonumber(b3:sub(2, 2) .. b3:sub(2, 2), 16) or 255
-			local b = tonumber(b3:sub(3, 3) .. b3:sub(3, 3), 16) or 255
-			return Color3.fromRGB(r, g, b)
+			return Color3.fromRGB(
+				tonumber(b3:sub(1, 1) .. b3:sub(1, 1), 16) or 255,
+				tonumber(b3:sub(2, 2) .. b3:sub(2, 2), 16) or 255,
+				tonumber(b3:sub(3, 3) .. b3:sub(3, 3), 16) or 255
+			)
 		end
 	end
-
 	local vec = parseCsv3(val)
 	if not vec then return nil end
 	if vec.X > 1 or vec.Y > 1 or vec.Z > 1 then
@@ -638,9 +721,7 @@ local function parseColorCl(val)
 end
 
 local function parseMaterialFlexible(val)
-	if typeof(val) == "EnumItem" and val.EnumType == Enum.Material then
-		return val
-	end
+	if typeof(val) == "EnumItem" and val.EnumType == Enum.Material then return val end
 	if type(val) == "string" then
 		local cleanName = val:gsub("^Enum%.Material%.", "")
 		for _, item in ipairs(Enum.Material:GetEnumItems()) do
@@ -695,9 +776,7 @@ local function normalizePartRecord(part, fallbackBlockName, fallbackId)
 	local rawSize = pickField(part, { "sz", "size", "Size", "scale", "Scale", "extents", "Extents", "Dimensions", "dimensions" })
 	local sizeVec = parseVec3WithAxisFallback(part, rawSize, { "sx", "wx", "width" }, { "sy", "hy", "height" }, { "sz", "lz", "length", "depth" }) or Vector3.one
 
-	local rawColor = pickField(part, { "cl", "color", "Color", "Color3", "col", "tint", "rgb", "RGB", "Hex", "hex" })
-	local colorVal = parseColorCl(rawColor)
-
+	local colorVal = parseColorCl(pickField(part, { "cl", "color", "Color", "Color3", "col", "tint", "rgb", "RGB", "Hex", "hex" }))
 	local rawAnchored = pickField(part, { "a", "anchored", "Anchored", "isAnchored" })
 	local rawCollide = pickField(part, { "cc", "canCollide", "CanCollide", "collide", "Collide" })
 	local rawShadow = pickField(part, { "ss", "castShadow", "CastShadow", "shadow", "Shadow" })
@@ -734,7 +813,6 @@ local function extractBindings(rawTable)
 	if type(rawTable) ~= "table" then return {} end
 	local rawBinds = pickField(rawTable, { "Bindings", "bindings", "Connections", "connections", "Links", "links", "Wiring", "wiring" })
 	if type(rawBinds) ~= "table" then return {} end
-
 	local out = {}
 	for _, b in pairs(rawBinds) do
 		if type(b) == "table" then
@@ -745,9 +823,7 @@ local function extractBindings(rawTable)
 end
 
 local function normalizeUniversalBuild(rawData)
-	if type(rawData) ~= "table" then
-		return nil, nil
-	end
+	if type(rawData) ~= "table" then return nil, nil end
 
 	local normalized = {}
 	local autoId = 1
@@ -821,9 +897,7 @@ local function normalizeUniversalBuild(rawData)
 		end
 	end
 
-	if #normalized == 0 then
-		return nil, nil
-	end
+	if #normalized == 0 then return nil, nil end
 
 	table.sort(normalized, function(a, b)
 		if a.id == b.id then
@@ -839,7 +913,6 @@ local function parseLineFormatFallback(rawText)
 	if type(rawText) ~= "string" then return nil end
 	local items = {}
 	local idx = 1
-
 	for line in rawText:gmatch("[^\r\n]+") do
 		local trimmed = line:match("^%s*(.-)%s*$")
 		if trimmed ~= "" and not trimmed:match("^%-%-") and not trimmed:match("^#") and not trimmed:match("^//") then
@@ -856,7 +929,6 @@ local function parseLineFormatFallback(rawText)
 					local rotVec = cols[4] and parseCsv3(cols[4]) or Vector3.zero
 					local colorVal = cols[5] and parseColorCl(cols[5]) or nil
 					local transVal = cols[6] and tonumber(cols[6]) or nil
-
 					if bName ~= "" and posVec then
 						table.insert(items, {
 							id = idx,
@@ -875,7 +947,6 @@ local function parseLineFormatFallback(rawText)
 			end
 		end
 	end
-
 	return #items > 0 and items or nil
 end
 
@@ -913,9 +984,7 @@ end
 
 local function exportPlotToV2(zoneObj)
 	local zonePart = getZonePart(zoneObj)
-	if not zonePart then
-		return nil, 0
-	end
+	if not zonePart then return nil, 0 end
 
 	local bGroups = {}
 	local seenObjects = {}
@@ -927,7 +996,6 @@ local function exportPlotToV2(zoneObj)
 		for _, desc in ipairs(container:GetDescendants()) do
 			local targetObj = nil
 			local blockName = nil
-
 			if desc:IsA("Model") and desc.PrimaryPart and not seenObjects[desc] then
 				if isPointInZoneXZ(desc.PrimaryPart.Position, zonePart) then
 					targetObj = desc
@@ -955,11 +1023,9 @@ local function exportPlotToV2(zoneObj)
 							seenObjects[child] = true
 						end
 					end
-
 					if not bGroups[blockName] then
 						bGroups[blockName] = {}
 					end
-
 					local rotDeg = cframeToRotDeg(part.CFrame)
 					table.insert(bGroups[blockName], makeV2Entry(
 						nextId,
@@ -974,7 +1040,6 @@ local function exportPlotToV2(zoneObj)
 							tr = part.Transparency,
 						}
 					))
-
 					nextId += 1
 					totalCount += 1
 				end
@@ -983,17 +1048,13 @@ local function exportPlotToV2(zoneObj)
 	end
 
 	local blocksFolder = workspace:FindFirstChild("Blocks")
-	if blocksFolder then
-		collectFromContainer(blocksFolder)
-	end
-	if zoneObj ~= blocksFolder then
-		collectFromContainer(zoneObj)
-	end
+	if blocksFolder then collectFromContainer(blocksFolder) end
+	if zoneObj ~= blocksFolder then collectFromContainer(zoneObj) end
 
 	return { v = 2, b = bGroups }, totalCount
 end
 
--- File Discovery & Cached Loading --
+-- File Discovery & Cached Loading
 local function ensureBuildFolder()
 	if typeof(isfolder) == "function" and typeof(makefolder) == "function" then
 		pcall(function()
@@ -1007,7 +1068,6 @@ end
 local function getBuildFiles()
 	local list = {}
 	ensureBuildFolder()
-
 	if typeof(isfolder) == "function" and typeof(listfiles) == "function" then
 		pcall(function()
 			for _, path in ipairs(listfiles(buildFolderName)) do
@@ -1016,7 +1076,6 @@ local function getBuildFiles()
 			end
 		end)
 	end
-
 	local presetNames = {}
 	for name in pairs(builtInBuilds) do
 		table.insert(presetNames, name)
@@ -1025,7 +1084,6 @@ local function getBuildFiles()
 	for _, name in ipairs(presetNames) do
 		table.insert(list, name)
 	end
-
 	if #list == 0 then
 		table.insert(list, "None")
 	end
@@ -1034,7 +1092,6 @@ end
 
 local function parseRawBuildString(raw)
 	if type(raw) ~= "string" then return nil, nil end
-
 	local jsonOk, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
 	if jsonOk and type(decoded) == "table" then
 		local norm, binds = normalizeUniversalBuild(decoded)
@@ -1055,7 +1112,6 @@ local function parseRawBuildString(raw)
 	if lineItems then
 		return lineItems, {}
 	end
-
 	return nil, nil
 end
 
@@ -1092,7 +1148,7 @@ local function loadBuildData(fileChoice, forceReload)
 	return entries, bindings
 end
 
--- Dynamic Block List From File --
+-- Dynamic Block List From File
 local function getFileBlockList(fileChoice)
 	local entries = loadBuildData(fileChoice)
 	if not entries or #entries == 0 then
@@ -1111,7 +1167,6 @@ local function getFileBlockList(fileChoice)
 			counts[bName] += 1
 		end
 	end
-
 	table.sort(names)
 
 	if #names == 0 then
@@ -1124,11 +1179,10 @@ local function getFileBlockList(fileChoice)
 		local owned = getBlockCount(bName)
 		table.insert(options, string.format("%s — %d req (have %d)", bName, needed, owned))
 	end
-
 	return options
 end
 
--- Low-Lag 3D Axis Draggers + Fast-Transform Preview System --
+-- Low-Lag 3D Axis Draggers + Fast-Transform Preview System
 local function clearDraggers()
 	activeAxisDrag = nil
 	table.clear(draggerHandles)
@@ -1147,7 +1201,11 @@ local function clearPreview()
 	end
 end
 
-local function applyPreviewTransformToObject(obj, targetCF, targetSize, entryColor, isInitialCreate)
+local function applyPreviewTransformToObject(obj, targetCF, targetSize, entryColor, isInitialCreate, lastCF)
+	if not isInitialCreate and lastCF and lastCF == targetCF then
+		return targetCF
+	end
+
 	local rotCF = targetCF.Rotation
 	local posVec = targetCF.Position
 
@@ -1165,13 +1223,9 @@ local function applyPreviewTransformToObject(obj, targetCF, targetSize, entryCol
 					end
 				end
 			end
-			if obj.PrimaryPart then
-				obj.PrimaryPart.Size = targetSize
-			else
-				local anyPart = obj:FindFirstChildWhichIsA("BasePart", true)
-				if anyPart then
-					anyPart.Size = targetSize
-				end
+			local targetPart = obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true)
+			if targetPart then
+				targetPart.Size = targetSize
 			end
 		end
 		if obj.PrimaryPart or obj:FindFirstChildWhichIsA("BasePart", true) then
@@ -1191,16 +1245,20 @@ local function applyPreviewTransformToObject(obj, targetCF, targetSize, entryCol
 		end
 		obj.CFrame = CFrame.new(posVec) * rotCF
 	end
+
+	return targetCF
 end
 
 local function updateDraggerTransforms(pivotPos)
-	local xCF = CFrame.new(pivotPos + Vector3.new(2.5, 0, 0)) * CFrame.Angles(0, 0, math.rad(90))
-	local yCF = CFrame.new(pivotPos + Vector3.new(0, 2.5, 0))
-	local zCF = CFrame.new(pivotPos + Vector3.new(0, 0, 2.5)) * CFrame.Angles(math.rad(90), 0, 0)
-
-	if draggerHandles.DragX then draggerHandles.DragX.CFrame = xCF end
-	if draggerHandles.DragY then draggerHandles.DragY.CFrame = yCF end
-	if draggerHandles.DragZ then draggerHandles.DragZ.CFrame = zCF end
+	if draggerHandles.DragX then
+		draggerHandles.DragX.CFrame = CFrame.new(pivotPos + Vector3.new(2.5, 0, 0)) * CFrame.Angles(0, 0, math.rad(90))
+	end
+	if draggerHandles.DragY then
+		draggerHandles.DragY.CFrame = CFrame.new(pivotPos + Vector3.new(0, 2.5, 0))
+	end
+	if draggerHandles.DragZ then
+		draggerHandles.DragZ.CFrame = CFrame.new(pivotPos + Vector3.new(0, 0, 2.5)) * CFrame.Angles(math.rad(90), 0, 0)
+	end
 end
 
 local function ensureManualDraggers(pivotPos, onDragDelta)
@@ -1250,17 +1308,19 @@ local function ensureManualDraggers(pivotPos, onDragDelta)
 	updateDraggerTransforms(pivotPos)
 end
 
--- Fast path: moves existing preview parts & draggers in-place without destroying/re-cloning
 local function updatePreviewTransformsOnly(statusLabel)
 	if not previewEnabled or not previewFolder or #previewEntriesCache == 0 then
 		return false
 	end
 
 	currentPlotOriginCF = getPlotOriginCFrame()
-	for _, rec in ipairs(previewEntriesCache) do
+	for idx, rec in ipairs(previewEntriesCache) do
 		if rec.obj and rec.obj.Parent then
 			local anchoredCF = getAnchoredCFrame(rec.item, currentPlotOriginCF, currentBoundsCenter)
-			applyPreviewTransformToObject(rec.obj, anchoredCF, rec.item.size, rec.entryColor, false)
+			rec.lastCF = applyPreviewTransformToObject(rec.obj, anchoredCF, rec.item.size, rec.entryColor, false, rec.lastCF)
+		end
+		if idx % 250 == 0 then
+			RunService.Heartbeat:Wait()
 		end
 	end
 
@@ -1284,7 +1344,6 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 		clearPreview()
 		return
 	end
-
 	if not forceRebuildInstances and previewFolder and #previewEntriesCache > 0 then
 		if updatePreviewTransformsOnly(statusLabel) then
 			return
@@ -1292,7 +1351,6 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 	end
 
 	clearPreview()
-
 	local entries = loadBuildData(selectedFile)
 	if not entries or #entries == 0 then
 		if statusLabel then
@@ -1309,32 +1367,41 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 	currentPlotOriginCF = getPlotOriginCFrame()
 	currentBoundsCenter = computeEntryCenter(entries)
 	local buildingParts = ReplicatedStorage:FindFirstChild("BuildingParts")
+	local templateLookup = {}
+	if buildingParts then
+		for _, child in ipairs(buildingParts:GetChildren()) do
+			templateLookup[child.Name] = child
+		end
+	end
 
-	for _, item in ipairs(entries) do
+	for i, item in ipairs(entries) do
 		local anchoredCF = getAnchoredCFrame(item, currentPlotOriginCF, currentBoundsCenter)
 		local entryColor = item.props and item.props.Color or nil
-		local templateObj = buildingParts and buildingParts:FindFirstChild(item.block)
+		local templateObj = templateLookup[item.block]
 		local previewObj
-
 		if templateObj then
 			previewObj = templateObj:Clone()
 			previewObj.Name = "Preview_" .. tostring(item.block)
-			applyPreviewTransformToObject(previewObj, anchoredCF, item.size, entryColor, true)
+			applyPreviewTransformToObject(previewObj, anchoredCF, item.size, entryColor, true, nil)
 		else
 			local part = Instance.new("Part")
 			part.Name = "Preview_" .. tostring(item.block)
 			part.Material = Enum.Material.SmoothPlastic
 			part.Color = entryColor or Color3.fromRGB(120, 195, 255)
-			applyPreviewTransformToObject(part, anchoredCF, item.size, entryColor, true)
+			applyPreviewTransformToObject(part, anchoredCF, item.size, entryColor, true, nil)
 			previewObj = part
 		end
-
 		previewObj.Parent = folder
 		table.insert(previewEntriesCache, {
 			item = item,
 			obj = previewObj,
 			entryColor = entryColor,
+			lastCF = anchoredCF,
 		})
+
+		if i % 200 == 0 then
+			RunService.Heartbeat:Wait()
+		end
 	end
 
 	local pivotPos = (currentPlotOriginCF * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
@@ -1351,7 +1418,6 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 	end
 end
 
--- Global Pointer Move/End for Manual 3D Draggers (Throttled to ~60Hz max) --
 UserInputService.InputChanged:Connect(function(input)
 	if not activeAxisDrag then return end
 	if input.UserInputType == Enum.UserInputType.MouseMovement
@@ -1372,9 +1438,9 @@ UserInputService.InputChanged:Connect(function(input)
 		local dist = math.max((cam.CFrame.Position - pivotPos).Magnitude, 4)
 		local axisScreenVec3, onScreen = cam:WorldToViewportPoint(pivotPos + activeAxisDrag.axis * 10)
 		local originScreenVec3 = cam:WorldToViewportPoint(pivotPos)
-
 		local dir2D = Vector2.new(axisScreenVec3.X - originScreenVec3.X, axisScreenVec3.Y - originScreenVec3.Y)
 		local len2D = dir2D.Magnitude
+
 		if onScreen and len2D > 1 then
 			local unit2D = dir2D / len2D
 			local projectedPx = screenDelta.X * unit2D.X + screenDelta.Y * unit2D.Y
@@ -1394,7 +1460,7 @@ UserInputService.InputEnded:Connect(function(input)
 	end
 end)
 
--- UI --
+-- UI
 local playerGui = player:WaitForChild("PlayerGui")
 if playerGui:FindFirstChild("AutoBuilderMobileUI") then
 	playerGui.AutoBuilderMobileUI:Destroy()
@@ -1431,7 +1497,6 @@ stroke.Color = Color3.fromRGB(65, 72, 88)
 stroke.Thickness = 1.5
 stroke.Parent = mainFrame
 
--- Header --
 local header = Instance.new("Frame")
 header.Name = "Header"
 header.Size = UDim2.new(1, 0, 0, 40)
@@ -1474,11 +1539,9 @@ collapseBtn.Text = "–"
 collapseBtn.Parent = header
 corner(collapseBtn, 7)
 
--- Dragging UI Window --
 do
 	local dragging = false
 	local dragStart, startPos
-
 	local function isPointer(input)
 		return input.UserInputType == Enum.UserInputType.Touch
 			or input.UserInputType == Enum.UserInputType.MouseButton1
@@ -1510,7 +1573,6 @@ do
 	end)
 end
 
--- Tab Bar --
 local tabBar = Instance.new("Frame")
 tabBar.Name = "TabBar"
 tabBar.Size = UDim2.new(1, -16, 0, 30)
@@ -1526,7 +1588,6 @@ tabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
 tabLayout.Padding = UDim.new(0, 4)
 tabLayout.Parent = tabBar
 
--- Scrollable Content Container --
 local contentScroll = Instance.new("ScrollingFrame")
 contentScroll.Name = "ContentScroll"
 contentScroll.Size = UDim2.new(1, -16, 1, -110)
@@ -1538,7 +1599,6 @@ contentScroll.ScrollingDirection = Enum.ScrollingDirection.Y
 contentScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
 contentScroll.Parent = mainFrame
 
--- Status Footer --
 local statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -16, 0, 24)
 statusLabel.Position = UDim2.new(0, 8, 1, -28)
@@ -1561,7 +1621,6 @@ collapseBtn.MouseButton1Click:Connect(function()
 	mainFrame.Size = collapsed and COLLAPSED_SIZE or EXPANDED_SIZE
 end)
 
--- Tab Pages --
 local buildPage = Instance.new("Frame")
 buildPage.Name = "BuildPage"
 buildPage.Size = UDim2.new(1, -6, 0, 0)
@@ -1611,6 +1670,7 @@ local tabLayouts = {
 }
 
 local tabButtons = {}
+
 local function selectTab(tabName)
 	for name, page in pairs(pages) do
 		page.Visible = (name == tabName)
@@ -1649,7 +1709,6 @@ for idx, name in ipairs({ "Build", "Preview", "Save" }) do
 	end)
 end
 
--- Dropdown Builder --
 local function makeDropdown(parent, labelText, options, initialValue, onSelect, order)
 	local holder = Instance.new("Frame")
 	holder.Size = UDim2.new(1, 0, 0, 52)
@@ -1730,7 +1789,6 @@ local function makeDropdown(parent, labelText, options, initialValue, onSelect, 
 	end
 
 	rebuildOptions(options, initialValue)
-
 	btn.MouseButton1Click:Connect(function()
 		menu.Visible = not menu.Visible
 	end)
@@ -1743,10 +1801,9 @@ local function makeDropdown(parent, labelText, options, initialValue, onSelect, 
 	}
 end
 
--- 1) BUILD TAB --
+-- 1) BUILD TAB
 local fileList = getBuildFiles()
 selectedFile = fileList[1] or "None"
-
 local initialBlockOpts = getFileBlockList(selectedFile)
 selectedBlockEntry = initialBlockOpts[1] or "No blocks in file"
 
@@ -1778,7 +1835,7 @@ toggleBtn.LayoutOrder = 3
 toggleBtn.Parent = buildPage
 corner(toggleBtn, 8)
 
--- 2) PREVIEW TAB --
+-- 2) PREVIEW TAB
 local previewToggleBtn = Instance.new("TextButton")
 previewToggleBtn.Name = "PreviewButton"
 previewToggleBtn.Size = UDim2.new(1, 0, 0, 30)
@@ -1857,11 +1914,11 @@ local function applyNudge(deltaVec)
 end
 
 local nudgeSpecs = {
-	{ label = "Up",      order = 1, vec = Vector3.new(0, 1, 0) },
-	{ label = "Down",    order = 2, vec = Vector3.new(0, -1, 0) },
-	{ label = "Left",    order = 3, vec = Vector3.new(-1, 0, 0) },
-	{ label = "Right",   order = 4, vec = Vector3.new(1, 0, 0) },
-	{ label = "Back",    order = 5, vec = Vector3.new(0, 0, 1) },
+	{ label = "Up", order = 1, vec = Vector3.new(0, 1, 0) },
+	{ label = "Down", order = 2, vec = Vector3.new(0, -1, 0) },
+	{ label = "Left", order = 3, vec = Vector3.new(-1, 0, 0) },
+	{ label = "Right", order = 4, vec = Vector3.new(1, 0, 0) },
+	{ label = "Back", order = 5, vec = Vector3.new(0, 0, 1) },
 	{ label = "Forward", order = 6, vec = Vector3.new(0, 0, -1) },
 }
 
@@ -1946,10 +2003,10 @@ local function applyRotate(yawDeg, pitchDeg)
 end
 
 local rotSpecs = {
-	{ label = "Rot Left",  order = 1, yaw = -1, pitch = 0 },
-	{ label = "Rot Right", order = 2, yaw = 1,  pitch = 0 },
-	{ label = "Rot Up",    order = 3, yaw = 0,  pitch = 1 },
-	{ label = "Rot Down",  order = 4, yaw = 0,  pitch = -1 },
+	{ label = "Rot Left", order = 1, yaw = -1, pitch = 0 },
+	{ label = "Rot Right", order = 2, yaw = 1, pitch = 0 },
+	{ label = "Rot Up", order = 3, yaw = 0, pitch = 1 },
+	{ label = "Rot Down", order = 4, yaw = 0, pitch = -1 },
 }
 
 for _, spec in ipairs(rotSpecs) do
@@ -1983,7 +2040,7 @@ previewToggleBtn.MouseButton1Click:Connect(function()
 	end
 end)
 
--- 3) SAVE TAB --
+-- 3) SAVE TAB
 local function getOtherPlotNames()
 	local otherZones = getAllZones(true)
 	if #otherZones > 0 then
@@ -1993,7 +2050,6 @@ local function getOtherPlotNames()
 		end
 		return names
 	end
-
 	local fallbackZones = getAllZones(false)
 	if #fallbackZones > 0 then
 		local names = {}
@@ -2002,7 +2058,6 @@ local function getOtherPlotNames()
 		end
 		return names
 	end
-
 	return { "No plot zones found" }
 end
 
@@ -2070,7 +2125,6 @@ savePlotBtn.MouseButton1Click:Connect(function()
 		statusLabel.Text = "Status: writefile unsupported"
 		return
 	end
-
 	local targetZone = selectedSourceZoneName and workspace:FindFirstChild(selectedSourceZoneName)
 	if not targetZone then
 		statusLabel.Text = "Status: Target plot not found"
@@ -2133,7 +2187,7 @@ local function setButtonState(running)
 	end
 end
 
--- Concurrent 4-Batch Build Execution --
+-- High-Detail 4-Batch Build Execution
 local function runAutoBuild()
 	if selectedFile == "None" then
 		statusLabel.Text = "Status: No file selected"
@@ -2148,8 +2202,7 @@ local function runAutoBuild()
 		return
 	end
 
-	local hrp = getHRP()
-	if not hrp then
+	if not getHRP() then
 		statusLabel.Text = "Status: Character missing"
 		setButtonState(false)
 		return
@@ -2170,6 +2223,7 @@ local function runAutoBuild()
 		return
 	end
 
+	statusLabel.Text = string.format("Preparing %d parts...", #entries)
 	local plotOriginCF = getPlotOriginCFrame()
 	local boundsCenter = computeEntryCenter(entries)
 	currentBoundsCenter = boundsCenter
@@ -2177,11 +2231,24 @@ local function runAutoBuild()
 	local staticBatch = {}
 	local functionBatch = {}
 	local allItems = {}
+	local zoneCF = zonePart.CFrame
+	local blockCountCache = {}
 
-	for _, item in ipairs(entries) do
+	for idx, item in ipairs(entries) do
 		local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
+		local bName = item.block
+		local ownedCount = blockCountCache[bName]
+		if ownedCount == nil then
+			ownedCount = getBlockCount(bName)
+			blockCountCache[bName] = ownedCount
+		end
+
 		local packet = {
 			item = item,
+			block = bName,
+			countArg = ownedCount > 0 and ownedCount or 1,
+			relCF = zoneCF:ToObjectSpace(targetCF),
+			anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true,
 			targetCF = targetCF,
 		}
 		table.insert(allItems, packet)
@@ -2189,6 +2256,10 @@ local function runAutoBuild()
 			table.insert(functionBatch, packet)
 		else
 			table.insert(staticBatch, packet)
+		end
+
+		if idx % 350 == 0 then
+			RunService.Heartbeat:Wait()
 		end
 	end
 
@@ -2205,20 +2276,27 @@ local function runAutoBuild()
 		end)
 	end
 
+	local sharedCache = nil
+	if autoBuildRunning and (#allItems > 0 or #bindings > 0) then
+		statusLabel.Text = "Indexing placed parts..."
+		sharedCache = buildCandidateCache(zone)
+	end
+
 	if autoBuildRunning then
 		local scaleTool = equipTool("ScalingTool")
 		statusLabel.Text = string.format("Batch 3/4 Properties (%d)...", #allItems)
-		applyPropertiesBatch(allItems, scaleTool, zone)
+		applyPropertiesBatch(allItems, scaleTool, zone, sharedCache)
 	end
 
 	local appliedBindings = 0
 	if autoBuildRunning then
 		statusLabel.Text = string.format("Batch 4/4 Bindings (%d)...", #bindings)
-		appliedBindings = applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone)
+		appliedBindings = applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone, sharedCache)
 	end
 
 	local totalPlaced = staticOk + funcOk
 	local totalFailed = staticFail + funcFail
+
 	if not autoBuildRunning then
 		statusLabel.Text = string.format("Stopped (%d ok, %d fail)", totalPlaced, totalFailed)
 	else
