@@ -1,4 +1,4 @@
--- Auto Builder (70k+ Block Scale + Server-Paced Placement + Low-Lag Preview)
+-- Auto Builder (Universal Format + Low-Lag Fast Preview + High-Volume 4-Batch Build)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -10,10 +10,9 @@ local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 local blockData = player:WaitForChild("Data")
 
--- Tuning for ~25/sec Server Rate Limit & 70k+ Block Builds
-local MAX_CONCURRENT_PLACE = 6
-local PLACE_PACING_SEC = 0.02
-local MAX_CONCURRENT_SCALE = 24
+-- Tuning (Zero artificial delays)
+local MAX_CONCURRENT_PLACE = 32
+local MAX_CONCURRENT_SCALE = 32
 local PROPERTY_YIELD_EVERY = 250
 local CACHE_YIELD_EVERY = 400
 local GRID_CELL_SIZE = 10
@@ -407,7 +406,7 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 	return bestObj
 end
 
--- Server-Paced Sliding-Window Batch Runner (Prevents ~25/sec Server Queue Choke)
+-- Undelayed Sliding-Window Concurrent Batch Runner
 local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache, onItemDone)
 	local total = #items
 	if total == 0 then return 0, 0 end
@@ -464,9 +463,6 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 			end
 			finishedCount += 1
 			activeWorkers -= 1
-			if PLACE_PACING_SEC > 0 then
-				task.wait(PLACE_PACING_SEC)
-			end
 			spawnNext()
 		end)
 	end
@@ -497,7 +493,7 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 	return okCount, failCount
 end
 
--- Batch 3: Fast Properties & Bounded Scale Concurrency
+-- Batch 3: Properties & Scaling
 local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
 	local total = #entries
 	if total == 0 then return end
@@ -2195,7 +2191,7 @@ local function setButtonState(running)
 	end
 end
 
--- 70k+ Block 4-Batch Build Execution
+-- 4-Batch Build Execution
 local function runAutoBuild()
 	if selectedFile == "None" then
 		statusLabel.Text = "Status: No file selected"
