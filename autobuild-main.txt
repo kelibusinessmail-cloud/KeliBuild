@@ -1,4 +1,4 @@
--- Auto Builder (Universal Format + Bound Function Blocks + Low-Lag Fast Preview + High-Volume 4-Batch Build)
+-- Auto Builder (Universal Format + Bound Function Blocks + Plot-Relative Export & Build + Low-Lag Preview)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -16,6 +16,7 @@ local MAX_CONCURRENT_SCALE = 28
 local PROPERTY_YIELD_EVERY = 350
 local CACHE_YIELD_EVERY = 600
 local GRID_CELL_SIZE = 10
+local ZONE_MARGIN_STUDS = 12
 
 -- State
 local autoBuildRunning = false
@@ -89,6 +90,9 @@ local function makeV2Entry(id, posVec, rotDegVec, sizeVec, colorVec, props, extr
 	if type(ex.bindId) == "number" then
 		entry.bindId = ex.bindId
 	end
+	if ex.plotRelative == true then
+		entry.rel = true
+	end
 	return entry
 end
 
@@ -114,9 +118,9 @@ local builtInBuilds = {
 		v = 2,
 		b = {
 			GlassBlock = {
-				makeV2Entry(1, Vector3.new(0, 1, 0), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.65, 0.85, 1), { tr = 0.5 }),
-				makeV2Entry(2, Vector3.new(0, 3, 0), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.65, 0.85, 1), { tr = 0.5 }),
-				makeV2Entry(3, Vector3.new(0, 5, 0), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.65, 0.85, 1), { tr = 0.5 }),
+				makeV2Entry(1, Vector3.new(0, 1, 0), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.65, 0.85, 1), { tr = 0.5 }, { plotRelative = true }),
+				makeV2Entry(2, Vector3.new(0, 3, 0), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.65, 0.85, 1), { tr = 0.5 }, { plotRelative = true }),
+				makeV2Entry(3, Vector3.new(0, 5, 0), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.65, 0.85, 1), { tr = 0.5 }, { plotRelative = true }),
 			},
 		},
 		Bindings = {},
@@ -132,7 +136,8 @@ local builtInBuilds = {
 					Vector3.zero,
 					Vector3.new(2, 1, 2),
 					Vector3.new(0.65, 0.85, 1),
-					{ tr = 0.5 }
+					{ tr = 0.5 },
+					{ plotRelative = true }
 				))
 				idCounter += 1
 			end
@@ -149,14 +154,14 @@ local builtInBuilds = {
 		v = 2,
 		b = {
 			WoodBlock = {
-				makeV2Entry(1, Vector3.new(0, 1, 0), Vector3.zero, Vector3.new(4, 1, 6), Vector3.new(0.55, 0.35, 0.2), {}),
+				makeV2Entry(1, Vector3.new(0, 1, 0), Vector3.zero, Vector3.new(4, 1, 6), Vector3.new(0.55, 0.35, 0.2), {}, { plotRelative = true }),
 			},
 			Seat = {
-				makeV2Entry(2, Vector3.new(0, 2, 0), Vector3.zero, Vector3.new(2, 1, 2), Vector3.new(0.85, 0.2, 0.2), {}, { bindId = 1 }),
+				makeV2Entry(2, Vector3.new(0, 2, 0), Vector3.zero, Vector3.new(2, 1, 2), Vector3.new(0.85, 0.2, 0.2), {}, { bindId = 1, plotRelative = true }),
 			},
 			JetTurbine = {
-				makeV2Entry(3, Vector3.new(-1.5, 2, 3), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.2, 0.65, 0.95), {}, { bindId = 2 }),
-				makeV2Entry(4, Vector3.new(1.5, 2, 3), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.2, 0.65, 0.95), {}, { bindId = 3 }),
+				makeV2Entry(3, Vector3.new(-1.5, 2, 3), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.2, 0.65, 0.95), {}, { bindId = 2, plotRelative = true }),
+				makeV2Entry(4, Vector3.new(1.5, 2, 3), Vector3.zero, Vector3.new(2, 2, 2), Vector3.new(0.2, 0.65, 0.95), {}, { bindId = 3, plotRelative = true }),
 			},
 		},
 		Bindings = {
@@ -243,7 +248,25 @@ local function getZonePart(zone)
 	if not zone then return nil end
 	if zone:IsA("BasePart") then return zone end
 	if zone:IsA("Model") then
-		return zone.PrimaryPart or zone:FindFirstChildWhichIsA("BasePart", true)
+		-- Prefer a larger plot/base part if present, otherwise PrimaryPart / first BasePart
+		local bestPart = zone.PrimaryPart
+		local bestArea = bestPart and (bestPart.Size.X * bestPart.Size.Z) or -1
+		for _, desc in ipairs(zone:GetDescendants()) do
+			if desc:IsA("BasePart") then
+				local n = string.lower(desc.Name)
+				if string.find(n, "plot", 1, true) or string.find(n, "zone", 1, true) or string.find(n, "base", 1, true) or string.find(n, "ground", 1, true) then
+					local area = desc.Size.X * desc.Size.Z
+					if area > bestArea then
+						bestArea = area
+						bestPart = desc
+					end
+				elseif not bestPart then
+					bestPart = desc
+					bestArea = desc.Size.X * desc.Size.Z
+				end
+			end
+		end
+		return bestPart
 	end
 	return nil
 end
@@ -277,20 +300,20 @@ local function getAllZones(excludeOwn)
 	return zones
 end
 
-local function isPointInZoneXZ(pos, zonePart)
+local function isPointInZoneXZ(pos, zonePart, extraMargin)
 	if not zonePart then return false end
 	local localPos = zonePart.CFrame:PointToObjectSpace(pos)
-	local halfX = zonePart.Size.X * 0.5
-	local halfZ = zonePart.Size.Z * 0.5
+	local margin = extraMargin or ZONE_MARGIN_STUDS
+	local halfX = (zonePart.Size.X * 0.5) + margin
+	local halfZ = (zonePart.Size.Z * 0.5) + margin
 	return math.abs(localPos.X) <= halfX and math.abs(localPos.Z) <= halfZ
 end
 
-local function getPlotOriginCFrame()
-	local zone = getPlayerZone()
-	local zonePart = getZonePart(zone)
+local function getPlotOriginCFrame(zonePartOverride)
+	local zonePart = zonePartOverride or getZonePart(getPlayerZone())
 	if zonePart then
 		local topY = zonePart.Size.Y * 0.5
-		return zonePart.CFrame * CFrame.new(0, topY + 1, 0)
+		return zonePart.CFrame * CFrame.new(0, topY, 0)
 	end
 	local hrp = getHRP()
 	if hrp then
@@ -321,9 +344,18 @@ local function computeEntryCenter(entries)
 end
 
 local function getAnchoredCFrame(item, plotOriginCF, boundsCenter)
+	-- Plot-relative entries already store coordinates relative to the plot origin
+	if item.isPlotRelative then
+		local rotatedPos = previewRotation:VectorToWorldSpace(item.cf.Position)
+		local finalWorldPos = (plotOriginCF * CFrame.new(rotatedPos + nudgeOffset)).Position
+		local finalRot = previewRotation * item.cf.Rotation
+		return CFrame.new(finalWorldPos) * finalRot
+	end
+
+	-- Legacy / unanchored builds: center around boundsCenter on the plot
 	local localOffset = item.cf.Position - boundsCenter
 	local rotatedLocalOffset = previewRotation:VectorToWorldSpace(localOffset)
-	local pivotWorldPos = (plotOriginCF * CFrame.new(boundsCenter)).Position + nudgeOffset
+	local pivotWorldPos = (plotOriginCF * CFrame.new(0, math.max(0, -boundsCenter.Y), 0)).Position + nudgeOffset
 	local finalWorldPos = pivotWorldPos + rotatedLocalOffset
 	local finalRot = previewRotation * item.cf.Rotation
 	return CFrame.new(finalWorldPos) * finalRot
@@ -793,6 +825,7 @@ local function normalizePartRecord(part, fallbackBlockName, fallbackId)
 	local rawAlpha = pickField(part, { "alpha", "Alpha", "opacity", "Opacity" })
 	local rawMat = pickField(part, { "mat", "material", "Material" })
 	local rawBindId = pickField(part, { "bindId", "BindId", "bindingId", "BindingId", "BoundToId", "boundToId" })
+	local isPlotRelative = parseBoolFlexible(pickField(part, { "rel", "relative", "isPlotRelative" })) == true
 
 	local transparency = tonumber(rawTrans)
 	if transparency == nil and tonumber(rawAlpha) ~= nil then
@@ -806,6 +839,7 @@ local function normalizePartRecord(part, fallbackBlockName, fallbackId)
 		id = numericId,
 		block = blockName,
 		isFunction = isFunctionBlockName(blockName),
+		isPlotRelative = isPlotRelative,
 		bindId = tonumber(rawBindId),
 		cf = cf,
 		size = sizeVec,
@@ -843,9 +877,7 @@ local function applyBindingsBatch(bindings, entries, plotOriginCF, boundsCenter,
 	end
 	local cache = sharedCache or buildCandidateCache(zone)
 	local applied = 0
-	local pivotPos = (plotOriginCF * CFrame.new(boundsCenter)).Position + nudgeOffset
 
-	-- Map bindId -> entry for fast lookup when a binding references an entry ID
 	local entryById = {}
 	if type(entries) == "table" then
 		for _, item in ipairs(entries) do
@@ -868,7 +900,8 @@ local function applyBindingsBatch(bindings, entries, plotOriginCF, boundsCenter,
 			local targetCF = nil
 			local posVec = parseCsv3(bPos)
 			if posVec then
-				targetCF = CFrame.new(pivotPos + previewRotation:VectorToWorldSpace(posVec - boundsCenter)) * previewRotation
+				local rotatedPos = previewRotation:VectorToWorldSpace(posVec)
+				targetCF = CFrame.new((plotOriginCF * CFrame.new(rotatedPos + nudgeOffset)).Position) * previewRotation
 			elseif refId and entryById[refId] then
 				local refItem = entryById[refId]
 				if bName == "" then bName = refItem.block end
@@ -1056,8 +1089,9 @@ local function encodeSingleLineV2(payload)
 		local encodedEntries = {}
 		for _, item in ipairs(entries) do
 			local bindPart = type(item.bindId) == "number" and string.format(',"bindId":%d', item.bindId) or ""
+			local relPart = item.rel == true and ',"rel":true' or ""
 			local entryJson = string.format(
-				'{"i":%d,"p":"%s","r":"%s","sz":"%s","cl":"%s","ss":%s,"cc":%s,"a":%s,"tr":%s%s}',
+				'{"i":%d,"p":"%s","r":"%s","sz":"%s","cl":"%s","ss":%s,"cc":%s,"a":%s,"tr":%s%s%s}',
 				math.floor(tonumber(item.i) or 1),
 				tostring(item.p or "0,0,0"),
 				tostring(item.r or "0,0,0"),
@@ -1067,7 +1101,8 @@ local function encodeSingleLineV2(payload)
 				tostring(item.cc == true),
 				tostring(item.a == true),
 				fmtNum(item.tr or 0),
-				bindPart
+				bindPart,
+				relPart
 			)
 			table.insert(encodedEntries, entryJson)
 		end
@@ -1085,7 +1120,7 @@ local function encodeSingleLineV2(payload)
 	return string.format('{"v":%d,"b":{%s}%s}', tonumber(payload.v) or 2, table.concat(bParts, ","), bindJson)
 end
 
-local function collectObjectBindingData(targetObj, part, blockName, entryId)
+local function collectObjectBindingData(targetObj, part, blockName, entryId, relPos)
 	local bindFields = {}
 	local hasBind = isFunctionBlockName(blockName)
 
@@ -1132,43 +1167,44 @@ local function collectObjectBindingData(targetObj, part, blockName, entryId)
 	end
 
 	bindFields.BoundToId = entryId
-	return makeFunctionBinding(entryId, blockName, part.Position, bindFields)
+	return makeFunctionBinding(entryId, blockName, relPos, bindFields)
 end
 
 local function exportPlotToV2(zoneObj)
 	local zonePart = getZonePart(zoneObj)
 	if not zonePart then return nil, 0 end
 
+	local originCF = getPlotOriginCFrame(zonePart)
 	local bGroups = {}
 	local bindingsList = {}
 	local seenObjects = {}
 	local nextId = 1
 	local totalCount = 0
 
-	local function collectFromContainer(container)
+	local function collectFromContainer(container, strictZoneCheck)
 		if not container then return end
 		for _, desc in ipairs(container:GetDescendants()) do
 			local targetObj = nil
 			local blockName = nil
 			if desc:IsA("Model") and desc.PrimaryPart and not seenObjects[desc] then
-				if isPointInZoneXZ(desc.PrimaryPart.Position, zonePart) then
+				if not strictZoneCheck or isPointInZoneXZ(desc.PrimaryPart.Position, zonePart, ZONE_MARGIN_STUDS) then
 					targetObj = desc
 					blockName = desc.Name
 				end
 			elseif desc:IsA("BasePart") and not seenObjects[desc] then
 				local parentModel = desc.Parent
 				if parentModel and parentModel:IsA("Model") and parentModel.PrimaryPart == desc then
-					if not seenObjects[parentModel] and isPointInZoneXZ(desc.Position, zonePart) then
+					if not seenObjects[parentModel] and (not strictZoneCheck or isPointInZoneXZ(desc.Position, zonePart, ZONE_MARGIN_STUDS)) then
 						targetObj = parentModel
 						blockName = parentModel.Name
 					end
-				elseif isPointInZoneXZ(desc.Position, zonePart) then
+				elseif not strictZoneCheck or isPointInZoneXZ(desc.Position, zonePart, ZONE_MARGIN_STUDS) then
 					targetObj = desc
 					blockName = desc.Name
 				end
 			end
 
-			if targetObj and blockName and blockName ~= "" and blockName ~= zoneObj.Name then
+			if targetObj and blockName and blockName ~= "" and blockName ~= zoneObj.Name and targetObj ~= zonePart then
 				local part = getTargetPart(targetObj)
 				if part then
 					seenObjects[targetObj] = true
@@ -1181,14 +1217,17 @@ local function exportPlotToV2(zoneObj)
 						bGroups[blockName] = {}
 					end
 					local thisId = nextId
-					local bindRec = collectObjectBindingData(targetObj, part, blockName, thisId)
+					local relCF = originCF:ToObjectSpace(part.CFrame)
+					local relPos = relCF.Position
+					local relRotDeg = cframeToRotDeg(relCF.Rotation)
+
+					local bindRec = collectObjectBindingData(targetObj, part, blockName, thisId, relPos)
 					local bindIdAttr = bindRec and thisId or nil
 
-					local rotDeg = cframeToRotDeg(part.CFrame)
 					table.insert(bGroups[blockName], makeV2Entry(
 						thisId,
-						part.Position,
-						rotDeg,
+						relPos,
+						relRotDeg,
 						part.Size,
 						Vector3.new(part.Color.R, part.Color.G, part.Color.B),
 						{
@@ -1197,7 +1236,7 @@ local function exportPlotToV2(zoneObj)
 							a = part.Anchored,
 							tr = part.Transparency,
 						},
-						{ bindId = bindIdAttr }
+						{ bindId = bindIdAttr, plotRelative = true }
 					))
 					if bindRec then
 						table.insert(bindingsList, bindRec)
@@ -1209,9 +1248,13 @@ local function exportPlotToV2(zoneObj)
 		end
 	end
 
+	if zoneObj and zoneObj ~= workspace:FindFirstChild("Blocks") then
+		collectFromContainer(zoneObj, false)
+	end
 	local blocksFolder = workspace:FindFirstChild("Blocks")
-	if blocksFolder then collectFromContainer(blocksFolder) end
-	if zoneObj ~= blocksFolder then collectFromContainer(zoneObj) end
+	if blocksFolder then
+		collectFromContainer(blocksFolder, true)
+	end
 
 	return { v = 2, b = bGroups, Bindings = bindingsList }, totalCount
 end
@@ -2387,7 +2430,7 @@ local function runAutoBuild()
 	end
 
 	statusLabel.Text = string.format("Centering %d parts...", #entries)
-	local plotOriginCF = getPlotOriginCFrame()
+	local plotOriginCF = getPlotOriginCFrame(zonePart)
 	local boundsCenter = computeEntryCenter(entries)
 	currentBoundsCenter = boundsCenter
 
