@@ -1,7 +1,3 @@
--- Auto Builder v5 (Universal Format + Span-Stretch + Adaptive Concurrency + Infinite Blocks)
--- v5: adaptive worker ramp (64 -> up to 400 workers, 400 blocks/s target), scaling concurrency 160,
---     all prior fixes (parseBoolFlexible order, statusLabel scope, pcall-guarded loads).
-
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
@@ -12,11 +8,11 @@ local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 local blockData = player:WaitForChild("Data")
 
--- Tuning (Adaptive Concurrency)
 local TARGET_BLOCKS_PER_SEC = 400
-local WORKER_COUNT_START = 64
-local WORKER_COUNT_MAX = 400
+local WORKER_COUNT_START = 96
+local WORKER_COUNT_MAX = 600
 local WORKER_RAMP_STEP = 32
+local WORKER_RAMP_MAX_PER_TICK = 128
 local WORKER_RAMP_INTERVAL = 0.1
 local FAIL_BACKOFF_RATIO = 0.25
 local MAX_CONCURRENT_SCALE = 160
@@ -25,14 +21,12 @@ local GRID_CELL_SIZE = 10
 local SCALE_DUPE_MIN_SIZE = 0.05
 local SPAN_TOLERANCE = 0.15
 
--- Forward declarations
 local statusLabel = nil
 local toggleBtn = nil
 local blockListDropdown = nil
 local fileDropdown = nil
 local fileList = nil
 
--- State
 local autoBuildRunning = false
 local scaleDupeEnabled = true
 local infiniteBlocksEnabled = false
@@ -88,7 +82,7 @@ local function fmtNum(n)
 	if math.abs(num - math.floor(num + 0.5)) < 1e-5 then
 		return tostring(math.floor(num + 0.5))
 	end
-	return string.format("%.4f", num):gsub("0+$", ""):gsub("%.$", "")
+	return (string.format("%.4f", num):gsub("0+$", ""):gsub("%.$", ""))
 end
 
 local function makeV2Entry(id, posVec, rotDegVec, sizeVec, colorVec, props)
@@ -149,7 +143,6 @@ local builtInBuilds = {
 	end)(),
 }
 
--- Time-based yield helper (yields only when 100ms of frame budget was consumed)
 local function newYielder()
 	local last = os.clock()
 	return function()
@@ -161,7 +154,6 @@ local function newYielder()
 	end
 end
 
--- Character & Tool Helpers
 local function getCharacter()
 	return player.Character
 end
@@ -212,7 +204,6 @@ local function equipTool(toolName)
 	return char:FindFirstChild(toolName) or tool
 end
 
--- Zone, Plot Anchor & Block Helpers
 local blockCountMemo = {}
 local function getBlockCount(name)
 	if type(name) ~= "string" or name == "" then return 0 end
@@ -272,9 +263,6 @@ local function forceAnchorBlocks(blocksList, propRF)
 	end
 end
 
--- =======================================================================
--- INFINITE SCALABLE & NON-SCALABLE BLOCKS
--- =======================================================================
 local function DupeScalableBlocks(blockName, amountNeeded, progressCallback)
 	local placeTool = equipTool("BuildingTool")
 	local scaleTool = equipTool("ScalingTool")
@@ -597,33 +585,37 @@ local function getPlotOriginCFrame()
 	return CFrame.identity
 end
 
+local function getPivotPosition(plotOriginCF)
+	return plotOriginCF.Position + nudgeOffset
+end
+
 local function computeEntryCenter(entries)
 	if not entries or #entries == 0 then
 		return Vector3.zero
 	end
 	local maybeYield = newYielder()
 	local minX, minY, minZ = math.huge, math.huge, math.huge
-	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
+	local maxX, maxZ = -math.huge, -math.huge
 	for i, item in ipairs(entries) do
 		local pos = item.cf.Position
+		local halfY = (typeof(item.size) == "Vector3" and item.size.Y or 0) * 0.5
+		local bottomY = pos.Y - halfY
 		if pos.X < minX then minX = pos.X end
-		if pos.Y < minY then minY = pos.Y end
+		if bottomY < minY then minY = bottomY end
 		if pos.Z < minZ then minZ = pos.Z end
 		if pos.X > maxX then maxX = pos.X end
-		if pos.Y > maxY then maxY = pos.Y end
 		if pos.Z > maxZ then maxZ = pos.Z end
 		if i % 4096 == 0 then
 			maybeYield()
 		end
 	end
-	return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
+	return Vector3.new((minX + maxX) * 0.5, minY, (minZ + maxZ) * 0.5)
 end
 
 local function getAnchoredCFrame(item, plotOriginCF, boundsCenter)
 	local localOffset = item.cf.Position - boundsCenter
 	local rotatedLocalOffset = previewRotation:VectorToWorldSpace(localOffset)
-	local pivotWorldPos = (plotOriginCF * CFrame.new(boundsCenter)).Position + nudgeOffset
-	local finalWorldPos = pivotWorldPos + rotatedLocalOffset
+	local finalWorldPos = getPivotPosition(plotOriginCF) + rotatedLocalOffset
 	local finalRot = previewRotation * item.cf.Rotation
 	return CFrame.new(finalWorldPos) * finalRot
 end
@@ -671,7 +663,6 @@ local function nearlyEqual(a, b, tol)
 	return math.abs((a or 0) - (b or 0)) <= (tol or SPAN_TOLERANCE)
 end
 
--- Span compression: buckets candidates by (block, rotation) so it's O(n*k), not O(n^2)
 local function buildSpanCompressedEntries(entries)
 	local neededByBlock = {}
 	for _, item in ipairs(entries) do
@@ -801,7 +792,6 @@ local function buildSpanCompressedEntries(entries)
 	return out, compressedRuns
 end
 
--- Spatial Grid Bucket Cache
 local function cellKeyFromPos(pos)
 	local cx = math.floor(pos.X / GRID_CELL_SIZE)
 	local cy = math.floor(pos.Y / GRID_CELL_SIZE)
@@ -907,8 +897,6 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 	return bestObj
 end
 
--- Adaptive-Concurrency Batch Runner: starts small, ramps workers while the server
--- is accepting placements and the rate is under target, freezes growth when failures climb.
 local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache, onItemDone)
 	local total = #items
 	if total == 0 then return 0, 0 end
@@ -931,8 +919,13 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 	local okCount = 0
 	local failCount = 0
 
-	local function workerLoop()
+	local workerLoop
+	local function spawnWorker()
 		liveWorkers += 1
+		task.spawn(workerLoop)
+	end
+
+	workerLoop = function()
 		while autoBuildRunning do
 			local idx = nextIndex
 			if idx > total then
@@ -962,12 +955,14 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 	local poolSize = math.min(WORKER_COUNT_START, total)
 	for _ = 1, poolSize do
 		if not autoBuildRunning then break end
-		task.spawn(workerLoop)
+		spawnWorker()
 	end
 
 	local lastUiClock = 0
 	local lastWinOk, lastWinFail = 0, 0
 	local lastWinClock = os.clock()
+	local rateEstimate = 0
+
 	while autoBuildRunning and finishedCount < total do
 		task.wait(WORKER_RAMP_INTERVAL)
 
@@ -980,16 +975,23 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 		lastWinOk, lastWinFail = okCount, failCount
 		local window = winOk + winFail
 		local windowRate = winOk / elapsed
+		if rateEstimate == 0 then
+			rateEstimate = windowRate
+		else
+			rateEstimate = rateEstimate * 0.6 + windowRate * 0.4
+		end
 
-		if window > 0 and autoBuildRunning then
-			local cleanWindow = (winFail / window) <= FAIL_BACKOFF_RATIO
-			local belowTarget = windowRate < TARGET_BLOCKS_PER_SEC
-			if cleanWindow and belowTarget and liveWorkers < WORKER_COUNT_MAX and nextIndex <= total then
-				for _ = 1, WORKER_RAMP_STEP do
-					if not autoBuildRunning or nextIndex > total or liveWorkers >= WORKER_COUNT_MAX then
-						break
-					end
-					task.spawn(workerLoop)
+		if window > 0 and autoBuildRunning and nextIndex <= total then
+			local failRatio = winFail / window
+			if failRatio <= FAIL_BACKOFF_RATIO and rateEstimate < TARGET_BLOCKS_PER_SEC and liveWorkers < WORKER_COUNT_MAX then
+				local perWorker = math.max(rateEstimate / math.max(liveWorkers, 1), 0.05)
+				local desired = math.ceil((TARGET_BLOCKS_PER_SEC / perWorker) * 1.1)
+				local addCount = math.max(desired - liveWorkers, WORKER_RAMP_STEP)
+				addCount = math.min(addCount, WORKER_RAMP_MAX_PER_TICK, WORKER_COUNT_MAX - liveWorkers)
+				addCount = math.min(addCount, total - nextIndex + 1)
+				for _ = 1, addCount do
+					if not autoBuildRunning or nextIndex > total then break end
+					spawnWorker()
 				end
 			end
 		end
@@ -1000,7 +1002,6 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 		end
 	end
 
-	-- Drain in-flight workers (they exit after their current InvokeServer returns)
 	while finishedCount < total and liveWorkers > 0 do
 		RunService.Heartbeat:Wait()
 	end
@@ -1017,7 +1018,6 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 	return okCount, failCount
 end
 
--- Batch 3: Properties & Scaling
 local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusText)
 	local total = #entries
 	if total == 0 then return end
@@ -1094,14 +1094,13 @@ local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boun
 	end
 end
 
--- Batch 4: Bindings
 local function applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone, sharedCache)
 	if type(bindings) ~= "table" or #bindings == 0 then
 		return 0
 	end
 	local cache = sharedCache or buildCandidateCache(zone)
 	local applied = 0
-	local pivotPos = (plotOriginCF * CFrame.new(boundsCenter)).Position + nudgeOffset
+	local pivotPos = getPivotPosition(plotOriginCF)
 
 	for _, bind in ipairs(bindings) do
 		if not autoBuildRunning then break end
@@ -1137,11 +1136,6 @@ local function applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone, sh
 	return applied
 end
 
--- =========================================================================
--- EXTRACTED LOADER (Parsers, Normalizers, Cache & Block List)
--- =========================================================================
-
--- Weak-keyed cache: per-record lowercase alias index, built once per table
 local KEY_METAS = setmetatable({}, { __mode = "k" })
 
 local function pickField(tbl, keys)
@@ -1171,7 +1165,6 @@ local function pickField(tbl, keys)
 	return nil
 end
 
--- Single-match CSV: "x,y,z" with zero allocations
 local function fastCsv3(s)
 	local a, b, c = s:match("^([^,]+),([^,]+),([^,]+)$")
 	if a then
@@ -1369,7 +1362,6 @@ local function extractBindings(rawTable)
 	return out
 end
 
--- Dedicated fast path for the v2 format (own exports, presets, most saves)
 local function csvToColor(s)
 	local v = fastCsv3(s)
 	if v then
@@ -1718,7 +1710,6 @@ local function getFileBlockList(fileChoice)
 	return { "Error reading file" }
 end
 
--- Export Encoder
 local function encodeSingleLineV2(payload)
 	local bParts = {}
 	local blockNames = {}
@@ -1823,7 +1814,6 @@ local function exportPlotToV2(zoneObj)
 	return { v = 2, b = bGroups }, totalCount
 end
 
--- Low-Lag 3D Axis Draggers + Fast-Transform Preview System
 local function clearDraggers()
 	activeAxisDrag = nil
 	table.clear(draggerHandles)
@@ -1966,8 +1956,7 @@ local function updatePreviewTransformsOnly(statusText)
 		end
 	end
 
-	local pivotPos = (currentPlotOriginCF * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
-	ensureManualDraggers(pivotPos, function(deltaStuds)
+	ensureManualDraggers(getPivotPosition(currentPlotOriginCF), function(deltaStuds)
 		nudgeOffset += deltaStuds
 		updatePreviewTransformsOnly(statusText)
 	end)
@@ -2047,8 +2036,7 @@ local function refreshPreview(statusText, forceRebuildInstances)
 		end
 	end
 
-	local pivotPos = (currentPlotOriginCF * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
-	ensureManualDraggers(pivotPos, function(deltaStuds)
+	ensureManualDraggers(getPivotPosition(currentPlotOriginCF), function(deltaStuds)
 		nudgeOffset += deltaStuds
 		updatePreviewTransformsOnly(statusText)
 	end)
@@ -2077,7 +2065,7 @@ UserInputService.InputChanged:Connect(function(input)
 		local screenDelta = input.Position - activeAxisDrag.lastScreenPos
 		activeAxisDrag.lastScreenPos = input.Position
 
-		local pivotPos = (getPlotOriginCFrame() * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
+		local pivotPos = getPivotPosition(getPlotOriginCFrame())
 		local dist = math.max((cam.CFrame.Position - pivotPos).Magnitude, 4)
 		local axisScreenVec3, onScreen = cam:WorldToViewportPoint(pivotPos + activeAxisDrag.axis * 10)
 		local originScreenVec3 = cam:WorldToViewportPoint(pivotPos)
@@ -2103,7 +2091,6 @@ UserInputService.InputEnded:Connect(function(input)
 	end
 end)
 
--- Build state & runner (defined before UI so the UI wiring can call them)
 local function setButtonState(running)
 	autoBuildRunning = running
 	if toggleBtn then
@@ -2257,7 +2244,6 @@ local function runAutoBuild()
 	setButtonState(false)
 end
 
--- UI (wrapped in a block so its locals don't count against the 200-local chunk limit)
 do
 	local playerGui = player:WaitForChild("PlayerGui")
 	if playerGui:FindFirstChild("AutoBuilderMobileUI") then
@@ -2599,7 +2585,6 @@ do
 		}
 	end
 
-	-- 1) BUILD TAB
 	fileList = getBuildFiles()
 	selectedFile = fileList[1] or "None"
 	local initialBlockOpts = getFileBlockList(selectedFile)
@@ -2669,7 +2654,6 @@ do
 	toggleBtn.Parent = buildPage
 	corner(toggleBtn, 8)
 
-	-- 2) PREVIEW TAB
 	local previewToggleBtn = Instance.new("TextButton")
 	previewToggleBtn.Name = "PreviewButton"
 	previewToggleBtn.Size = UDim2.new(1, 0, 0, 30)
@@ -2895,7 +2879,6 @@ do
 		end
 	end)
 
-	-- 3) SAVE TAB
 	local function getOtherPlotNames()
 		local otherZones = getAllZones(true)
 		if #otherZones > 0 then
