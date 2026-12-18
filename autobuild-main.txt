@@ -1,8 +1,7 @@
--- Auto Builder v6 (Persistent Infinite Resources + Fast Pipeline + Session Safety)
--- Merges autobuild-main.lua v5 + TestingscriptITSBETA.lua infinite-blocks logic
--- Improvements: persistent dupe cache, session tokens, fixed zone lookup,
---              blockCountMemo invalidation, BETA logging, progress bar,
---              merged concurrent static+function pass, orphan cleanup.
+-- Auto Builder v6.1 (Full Fixed Release)
+-- Fixes: Fresh block count reads (prevents silent server rejection on count < owned),
+--        ClickDetector draggers (fixes Part.InputBegan crash),
+--        Persistent infinite resources, Session tokens, BETA logging.
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -28,12 +27,11 @@ local SPAN_TOLERANCE        = 0.15
 local DRAIN_TIMEOUT         = 30
 
 -- ==================== PERSISTENT DUPE CACHE ====================
-local FOLDER_PATH   = "SOPERA_WORKSPACE"
-local FOLDER_PREFIX = FOLDER_PATH .. "/"
+local FOLDER_PATH     = "SOPERA_WORKSPACE"
+local FOLDER_PREFIX   = FOLDER_PATH .. "/"
 local DUPE_CACHE_FILE = FOLDER_PREFIX .. "DUPED_BLOCKS.json"
 local detailedBuildLogs = true
 
--- In-memory persistent cache: { [blockName] = totalOwnedByDupe }
 local persistentDupes = {}
 local persistentDupesDirty = false
 
@@ -50,7 +48,7 @@ local function loadPersistentDupes()
     if typeof(readfile) ~= "function" then return end
     pcall(function()
         ensureFolder()
-        if isfile(DUPE_CACHE_FILE) then
+        if typeof(isfile) == "function" and isfile(DUPE_CACHE_FILE) then
             local raw = readfile(DUPE_CACHE_FILE)
             local ok, decoded = pcall(HttpService.JSONDecode, HttpService, raw)
             if ok and type(decoded) == "table" then
@@ -115,7 +113,7 @@ local blockCountMemo = {}
 local activeAxisDrag = nil
 local lastDragUpdateClock = 0
 
--- ==================== LOGGING (BETA-style, buffered) ====================
+-- ==================== LOGGING ====================
 local logBuffer = {}
 local LOG_FLUSH_EVERY = 50
 
@@ -290,15 +288,21 @@ local function equipTool(toolName)
     return char:FindFirstChild(toolName) or tool
 end
 
--- ==================== BLOCK HELPERS ====================
+-- ==================== BLOCK COUNT HELPERS ====================
+-- Fresh read: always reads directly from player.Data (fixes stale memo bug)
+local function getFreshBlockCount(name)
+    if type(name) ~= "string" or name == "" then return 0 end
+    local item = blockData and blockData:FindFirstChild(name)
+    local value = item and tonumber(item.Value) or 0
+    blockCountMemo[name] = value
+    return value
+end
+
 local function getBlockCount(name)
     if type(name) ~= "string" or name == "" then return 0 end
     local cached = blockCountMemo[name]
     if cached ~= nil then return cached end
-    local item = blockData:FindFirstChild(name)
-    local value = item and tonumber(item.Value) or 0
-    blockCountMemo[name] = value
-    return value
+    return getFreshBlockCount(name)
 end
 
 local function invalidateBlockCount(name)
@@ -314,7 +318,6 @@ local function getZonePart(zone)
     return nil
 end
 
--- FIXED: proper team-color name parsing
 local function getPlayerZone()
     local teamName = player.Team and player.Team.Name
     local zoneName = teamName and (teamName .. "Zone")
@@ -335,7 +338,6 @@ local function getPlayerBlocksFolder()
     return blocksRoot and blocksRoot:FindFirstChild(player.Name)
 end
 
--- FIXED: equips PropertiesTool if needed
 local function forceAnchorBlocks(blocksList, propRF)
     if not blocksList or #blocksList == 0 then return end
     if not propRF then
@@ -395,12 +397,20 @@ local function DupeScalableBlocks(blockName, amountNeeded, progressCallback)
     local scaleTool = equipTool("ScalingTool")
     local placeRF = placeTool and placeTool:FindFirstChild("RF")
     local scaleRF = scaleTool and scaleTool:FindFirstChild("RF")
-    local myZone = getZonePart(getPlayerZone())
+    local myZone = getPlayerZone()
     local folder = getPlayerBlocksFolder()
 
     if not (placeRF and scaleRF and myZone and folder) then
         warn("[InfiniteBlocks] Required tools, plot zone, or Blocks folder missing!")
         logBuild("missing tools/zone/folder", blockName, "FAIL")
+        return false
+    end
+
+    -- Fresh read required: server rejects placement if count < owned
+    local owned = getFreshBlockCount(blockName)
+    if owned <= 0 then
+        warn("[InfiniteBlocks] Cannot dupe " .. tostring(blockName) .. " — owned count is 0")
+        logBuild("owned count is 0", blockName, "FAIL")
         return false
     end
 
@@ -413,25 +423,42 @@ local function DupeScalableBlocks(blockName, amountNeeded, progressCallback)
     local beforeMap = {}
     for _, b in ipairs(folder:GetChildren()) do beforeMap[b] = true end
 
-    pcall(function()
-        placeRF:InvokeServer(blockName, math.max(1, getBlockCount(blockName)), myZone, CFrame.new(0, 2, 0), true, true)
+    -- Pass fresh owned count (NOT math.max(1, stale_memo))
+    local okPlace, placeRes = pcall(function()
+        return placeRF:InvokeServer(blockName, owned, myZone, CFrame.new(0, 2, 0), true, true)
     end)
+    if not okPlace then
+        warn("[InfiniteBlocks] placeRF error: " .. tostring(placeRes))
+    end
 
     local dupBlock = nil
     local t0 = os.clock()
-    while (os.clock() - t0) < 4 do
+    while (os.clock() - t0) < 5 do
         for _, b in ipairs(folder:GetChildren()) do
-            if b.Name == blockName and not beforeMap[b] and b:FindFirstChild("PPart") then
-                dupBlock = b
-                break
+            if b.Name == blockName and not beforeMap[b] then
+                local p = b:FindFirstChild("PPart")
+                    or b.PrimaryPart
+                    or b:FindFirstChildWhichIsA("BasePart", true)
+                if p then
+                    dupBlock = b
+                    break
+                end
             end
         end
         if dupBlock then break end
-        task.wait()
+        task.wait(0.05)
     end
 
     if not dupBlock then
-        warn("[InfiniteBlocks] Failed to detect placed scalable block: " .. tostring(blockName))
+        local spawned = {}
+        for _, b in ipairs(folder:GetChildren()) do
+            if not beforeMap[b] then
+                table.insert(spawned, b.Name .. " [" .. b.ClassName .. "]")
+            end
+        end
+        warn("[InfiniteBlocks] Failed to detect placed scalable block: " .. tostring(blockName)
+            .. " (owned=" .. tostring(owned)
+            .. ", new=" .. (#spawned > 0 and table.concat(spawned, ",") or "NONE") .. ")")
         logBuild("detect failed", blockName, "FAIL")
         return false
     end
@@ -474,7 +501,7 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
     local inputScript = ReplicatedStorage:FindFirstChild("InputLocalScript")
     local queueRF = inputScript and inputScript:FindFirstChild("QueueBlocksRequest")
 
-    local myZone = getZonePart(getPlayerZone())
+    local myZone = getPlayerZone()
     local folder = getPlayerBlocksFolder()
 
     if not (placeRF and scaleRF and deleteRF and propRF and queueRF and myZone and folder) then
@@ -507,11 +534,14 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
         local t0 = os.clock()
         while (os.clock() - t0) < (timeout or 4.0) do
             for _, b in ipairs(folder:GetChildren()) do
-                if b.Name == name and not beforeMap[b] and b:FindFirstChild("PPart") then
-                    return b
+                if b.Name == name and not beforeMap[b] then
+                    local p = b:FindFirstChild("PPart")
+                        or b.PrimaryPart
+                        or b:FindFirstChildWhichIsA("BasePart", true)
+                    if p then return b end
                 end
             end
-            task.wait()
+            task.wait(0.05)
         end
         return nil
     end
@@ -527,16 +557,24 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
         while isSessionAlive(mySession) and duplicatedForThisType < neededAmount do
             local helperPiston, helperBase = nil, nil
 
+            -- Piston placement (fresh count)
+            local pistonOwned = getFreshBlockCount("Piston")
+            if pistonOwned <= 0 then
+                warn("[InfiniteBlocks] Owned 0 Piston — cannot build dupe machine")
+                break
+            end
+
             local beforePiston = {}
             for _, b in ipairs(folder:GetChildren()) do beforePiston[b] = true end
 
             local pistonRelCF = CFrame.fromMatrix(Vector3.new(0, currentElevationY, backZ), colX, colY, colZ)
             pcall(function()
-                placeRF:InvokeServer("Piston", math.max(1, getBlockCount("Piston")), myZone, pistonRelCF, true, true)
+                placeRF:InvokeServer("Piston", pistonOwned, myZone, pistonRelCF, true, true)
             end)
             helperPiston = waitForBlock("Piston", beforePiston, 4.0)
             local pistonPart = helperPiston and (helperPiston:FindFirstChild("PPart") or helperPiston:FindFirstChild("Base"))
             if not helperPiston or not pistonPart then break end
+            invalidateBlockCount("Piston")
 
             pcall(function()
                 propRF:InvokeServer("Piston length", { helperPiston }, 10.5)
@@ -554,13 +592,20 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
             firePistonQueue(helperPiston, false)
             task.wait(0.05)
 
+            -- WoodBlock base placement (fresh count)
+            local woodOwned = getFreshBlockCount("WoodBlock")
+            if woodOwned <= 0 then
+                pcall(function() deleteRF:InvokeServer(helperPiston) end)
+                break
+            end
+
             local beforeWood = {}
             for _, b in ipairs(folder:GetChildren()) do beforeWood[b] = true end
             local topSizeX = (topPart:IsA("BasePart") and topPart.Size.X) or 2
             local offsetDist = (topSizeX * 0.5) + 1
 
             pcall(function()
-                placeRF:InvokeServer("WoodBlock", math.max(1, getBlockCount("WoodBlock")), topPart, CFrame.new(-offsetDist, 0, 0), false, true)
+                placeRF:InvokeServer("WoodBlock", woodOwned, topPart, CFrame.new(-offsetDist, 0, 0), false, true)
             end)
             helperBase = waitForBlock("WoodBlock", beforeWood, 4.0)
             local woodPart = helperBase and (helperBase:FindFirstChild("PPart") or helperBase.PrimaryPart)
@@ -568,6 +613,7 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
                 pcall(function() deleteRF:InvokeServer(helperPiston) end)
                 break
             end
+            invalidateBlockCount("WoodBlock")
 
             local addHeight = 6
             local scaledWoodSize = Vector3.new(2, 2 + addHeight, 2)
@@ -581,6 +627,13 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
             local currentMachineBlocks = {}
 
             while isSessionAlive(mySession) and duplicatedForThisType < neededAmount and machinePlacedCount < MAX_BLOCKS_PER_MACHINE do
+                -- Fresh read for target block (server rejects if count < owned)
+                local targetOwned = getFreshBlockCount(blockName)
+                if targetOwned <= 0 then
+                    warn("[InfiniteBlocks] Out of " .. blockName .. " for piston dupe")
+                    break
+                end
+
                 local beforeSpawn = {}
                 for _, b in ipairs(folder:GetChildren()) do beforeSpawn[b] = true end
 
@@ -589,7 +642,7 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
                 local blockRelCF = CFrame.new(0, centerOffset, 0)
 
                 pcall(function()
-                    placeRF:InvokeServer(blockName, math.max(1, getBlockCount(blockName)), woodPart, blockRelCF, false, true)
+                    placeRF:InvokeServer(blockName, targetOwned, woodPart, blockRelCF, false, true)
                 end)
 
                 local newBlock = waitForBlock(blockName, beforeSpawn, 4.0)
@@ -648,7 +701,7 @@ local function ensureInfiniteBlocksForBuild(entries)
 
     local scalableTargets, nonScalableTargets = {}, {}
     for name, needed in pairs(requiredByBlock) do
-        local owned = getBlockCount(name) + getPersistentDupeCount(name)
+        local owned = getFreshBlockCount(name) + getPersistentDupeCount(name)
         if owned < needed then
             local deficit = needed - owned
             if isFunctionBlockName(name) then
@@ -871,7 +924,7 @@ local function buildSpanCompressedEntries(entries)
         if not consumed[i] then
             local merged = nil
             if not item.isFunction and type(item.block) == "string" and item.block ~= "" then
-                local owned = getBlockCount(item.block)
+                local owned = getFreshBlockCount(item.block)
                 local needed = neededByBlock[item.block] or 0
                 if owned < needed then
                     local rx, ry, rz = item.cf.Rotation:ToEulerAnglesXYZ()
@@ -983,10 +1036,11 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
     local rf = buildTool and buildTool:FindFirstChild("RF")
     if not rf or not zonePart then return 0, total end
 
+    -- Always start batch counts from fresh reads (never stale memo)
     for _, item in ipairs(items) do
         local bName = item.block
         if blockCountCache[bName] == nil then
-            blockCountCache[bName] = getBlockCount(bName)
+            blockCountCache[bName] = getFreshBlockCount(bName)
         end
     end
 
@@ -1006,22 +1060,49 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 
             local item = items[idx]
             local bName = item.block
-            local ownedCount = blockCountCache[bName] or 1
+
+            -- Use tracked batch count (decrements after each success),
+            -- but if it somehow hit 0, refresh from live Data first
+            local ownedCount = blockCountCache[bName]
+            if not ownedCount or ownedCount <= 0 then
+                ownedCount = getFreshBlockCount(bName)
+                blockCountCache[bName] = ownedCount
+            end
+            if ownedCount <= 0 then
+                failCount += 1
+                finishedCount += 1
+                -- give worker loop a chance to continue
+                continue
+            end
+
             local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
             local relCF = zoneCF:ToObjectSpace(targetCF)
-            local countArg = ownedCount > 0 and ownedCount or 1
+            local countArg = ownedCount
             local anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true
 
             local ok, res = pcall(rf.InvokeServer, rf, bName, countArg, zonePart, relCF, anchored, targetCF, false)
             if ok and res ~= false then
                 okCount += 1
-                -- FIX: decrement local cache so next placement passes fresh count
                 local cur = blockCountCache[bName] or 1
-                blockCountCache[bName] = math.max(1, cur - 1)
+                blockCountCache[bName] = math.max(0, cur - 1)
                 invalidateBlockCount(bName)
             else
+                -- Retry once with fresh count if it failed (maybe stale)
+                local fresh = getFreshBlockCount(bName)
+                if fresh > 0 and fresh ~= countArg then
+                    local ok2, res2 = pcall(rf.InvokeServer, rf, bName, fresh, zonePart, relCF, anchored, targetCF, false)
+                    if ok2 and res2 ~= false then
+                        okCount += 1
+                        blockCountCache[bName] = math.max(0, fresh - 1)
+                        invalidateBlockCount(bName)
+                        finishedCount += 1
+                        goto worker_continue
+                    end
+                end
                 failCount += 1
             end
+
+            ::worker_continue::
             finishedCount += 1
         end
         liveWorkers -= 1
@@ -1038,7 +1119,6 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
     while autoBuildRunning and finishedCount < total do
         task.wait(WORKER_RAMP_INTERVAL)
 
-        -- Periodic tool re-equip (in case player switched hotbar)
         if (os.clock() - lastEquipCheck) > 2 then
             lastEquipCheck = os.clock()
             if buildTool.Parent ~= getCharacter() then
@@ -1068,7 +1148,6 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
         end
     end
 
-    -- Drain with timeout (fixes hang on stalled InvokeServer)
     local drainStart = os.clock()
     while finishedCount < total and liveWorkers > 0 and (os.clock() - drainStart) < DRAIN_TIMEOUT do
         RunService.Heartbeat:Wait()
@@ -1651,7 +1730,7 @@ local function getFileBlockList(fileChoice)
         local options = {}
         for _, bName in ipairs(names) do
             local needed = counts[bName]
-            local owned = getBlockCount(bName) + getPersistentDupeCount(bName)
+            local owned = getFreshBlockCount(bName) + getPersistentDupeCount(bName)
             table.insert(options, string.format("%s — %d req (have %d)", bName, needed, owned))
         end
         return options
@@ -1741,7 +1820,7 @@ local function exportPlotToV2(zoneObj)
     return { v = 2, b = bGroups }, totalCount
 end
 
--- ==================== PREVIEW SYSTEM ====================
+-- ==================== PREVIEW SYSTEM (FIXED DRAGGERS) ====================
 local function clearDraggers()
     activeAxisDrag = nil
     table.clear(draggerHandles)
@@ -1822,11 +1901,17 @@ local function ensureManualDraggers(pivotPos, onDragDelta)
         handle.CanCollide = false; handle.CanQuery = true; handle.CastShadow = false
         handle.Parent = folder
         draggerHandles[ax.name] = handle
-        handle.InputBegan:Connect(function(input)
-            if input.UserInputType == Enum.UserInputType.MouseButton1
-                or input.UserInputType == Enum.UserInputType.Touch then
-                activeAxisDrag = { axis = ax.axis, lastScreenPos = input.Position, onDelta = onDragDelta }
-            end
+
+        -- FIXED: Part has no InputBegan; use ClickDetector
+        local cd = Instance.new("ClickDetector")
+        cd.MaxActivationDistance = 500
+        cd.Parent = handle
+        cd.MouseButton1Down:Connect(function()
+            activeAxisDrag = {
+                axis = ax.axis,
+                lastScreenPos = UserInputService:GetMouseLocation(),
+                onDelta = onDragDelta,
+            }
         end)
     end
     updateDraggerTransforms(pivotPos)
@@ -1999,7 +2084,7 @@ titleLabel.Font = Enum.Font.GothamBold
 titleLabel.TextSize = 15
 titleLabel.TextXAlignment = Enum.TextXAlignment.Left
 titleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
-titleLabel.Text = "Auto Builder v6"
+titleLabel.Text = "Auto Builder v6.1"
 titleLabel.Parent = header
 
 refreshBtn = Instance.new("TextButton")
@@ -2088,7 +2173,6 @@ statusLabel.Text = "Status: Idle"
 statusLabel.Parent = mainFrame
 corner(statusLabel, 7)
 
--- Progress bar (NEW in v6)
 local progressBar = Instance.new("Frame")
 progressBar.Name = "ProgressBar"
 progressBar.Size = UDim2.new(1, -16, 0, 4)
@@ -2729,7 +2813,6 @@ local function runAutoBuild()
         setProgress(placedSoFar, totalEntries)
     end
 
-    -- Batch 1: static
     statusLabel.Text = string.format("Batch 1/4 Static (%d)...", #staticEntries)
     local staticOk, staticFail = runConcurrentBatch(
         staticEntries, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache,
@@ -2738,7 +2821,6 @@ local function runAutoBuild()
             statusLabel.Text = string.format("B1 Static: %d/%d", done, total)
         end)
 
-    -- Batch 2: function blocks
     local funcOk, funcFail = 0, 0
     if isSessionAlive(mySession) and #functionEntries > 0 then
         statusLabel.Text = string.format("Batch 2/4 Function (%d)...", #functionEntries)
