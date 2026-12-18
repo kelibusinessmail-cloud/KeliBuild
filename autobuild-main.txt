@@ -1,4 +1,6 @@
 -- Auto Builder (Universal Format + Span-Stretch Completion + Low-Lag Preview + 4-Batch Build + Infinite Blocks)
+-- v3: Fast load (v2 fast-path parser, cached alias resolution, time-based yields),
+--     O(n·k) span compression, statusLabel scope fix, piston cleanup fix, Reset Transform.
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -14,10 +16,12 @@ local blockData = player:WaitForChild("Data")
 local WORKER_COUNT = 28
 local MAX_CONCURRENT_SCALE = 28
 local PROPERTY_YIELD_EVERY = 350
-local CACHE_YIELD_EVERY = 600
 local GRID_CELL_SIZE = 10
 local SCALE_DUPE_MIN_SIZE = 0.05
 local SPAN_TOLERANCE = 0.15
+
+-- Forward declarations
+local statusLabel = nil -- [FIX] assigned in UI section; referenced by earlier functions safely
 
 -- State
 local autoBuildRunning = false
@@ -53,15 +57,21 @@ local FUNCTION_BLOCK_KEYWORDS = {
 	"piston", "portal",
 }
 
+local isFunctionBlockNameCache = {}
 local function isFunctionBlockName(blockName)
 	if type(blockName) ~= "string" then return false end
+	local cached = isFunctionBlockNameCache[blockName]
+	if cached ~= nil then return cached end
 	local lower = string.lower(blockName)
+	local result = false
 	for _, kw in ipairs(FUNCTION_BLOCK_KEYWORDS) do
 		if string.find(lower, kw, 1, true) then
-			return true
+			result = true
+			break
 		end
 	end
-	return false
+	isFunctionBlockNameCache[blockName] = result
+	return result
 end
 
 local function fmtNum(n)
@@ -130,6 +140,19 @@ local builtInBuilds = {
 	end)(),
 }
 
+-- [OPT] Time-based yield helper: only yields when real frame budget was exceeded,
+-- instead of fixed count thresholds (which stalled small files and stalled multiple times per frame on big ones).
+local function newYielder()
+	local last = os.clock()
+	return function()
+		local now = os.clock()
+		if now - last >= 0.1 then
+			last = now
+			RunService.Heartbeat:Wait()
+		end
+	end
+end
+
 -- Character & Tool Helpers
 local function getCharacter()
 	return player.Character
@@ -182,10 +205,15 @@ local function equipTool(toolName)
 end
 
 -- Zone, Plot Anchor & Block Helpers
+local blockCountMemo = {}
 local function getBlockCount(name)
 	if type(name) ~= "string" or name == "" then return 0 end
+	local cached = blockCountMemo[name]
+	if cached ~= nil then return cached end
 	local item = blockData:FindFirstChild(name)
-	return item and tonumber(item.Value) or 0
+	local value = item and tonumber(item.Value) or 0
+	blockCountMemo[name] = value
+	return value
 end
 
 local function getZonePart(zone)
@@ -378,6 +406,9 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
 		local duplicatedForThisType = 0
 
 		while autoBuildRunning and duplicatedForThisType < neededAmount do
+			local helperPiston = nil
+			local helperBase = nil
+
 			local beforePiston = {}
 			for _, b in ipairs(folder:GetChildren()) do beforePiston[b] = true end
 
@@ -385,7 +416,7 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
 			pcall(function()
 				placeRF:InvokeServer("Piston", math.max(1, getBlockCount("Piston")), myZone, pistonRelCF, true, true)
 			end)
-			local helperPiston = waitForBlock("Piston", beforePiston, 2.5)
+			helperPiston = waitForBlock("Piston", beforePiston, 2.5)
 			local pistonPart = helperPiston and (helperPiston:FindFirstChild("PPart") or helperPiston:FindFirstChild("Base"))
 			if not helperPiston or not pistonPart then break end
 
@@ -413,9 +444,10 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
 			pcall(function()
 				placeRF:InvokeServer("WoodBlock", math.max(1, getBlockCount("WoodBlock")), topPart, CFrame.new(-offsetDist, 0, 0), false, true)
 			end)
-			local helperBase = waitForBlock("WoodBlock", beforeWood, 2.5)
+			helperBase = waitForBlock("WoodBlock", beforeWood, 2.5)
 			local woodPart = helperBase and (helperBase:FindFirstChild("PPart") or helperBase.PrimaryPart)
 			if not helperBase or not woodPart then
+				-- [FIX] always clean up the piston when the wood base failed to spawn
 				pcall(function() deleteRF:InvokeServer(helperPiston) end)
 				break
 			end
@@ -562,6 +594,7 @@ local function computeEntryCenter(entries)
 	if not entries or #entries == 0 then
 		return Vector3.zero
 	end
+	local maybeYield = newYielder()
 	local minX, minY, minZ = math.huge, math.huge, math.huge
 	local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
 	for i, item in ipairs(entries) do
@@ -572,8 +605,8 @@ local function computeEntryCenter(entries)
 		if pos.X > maxX then maxX = pos.X end
 		if pos.Y > maxY then maxY = pos.Y end
 		if pos.Z > maxZ then maxZ = pos.Z end
-		if i % 3000 == 0 then
-			RunService.Heartbeat:Wait()
+		if i % 4096 == 0 then
+			maybeYield()
 		end
 	end
 	return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
@@ -631,8 +664,9 @@ local function nearlyEqual(a, b, tol)
 	return math.abs((a or 0) - (b or 0)) <= (tol or SPAN_TOLERANCE)
 end
 
--- Compress collinear runs of same-block, same-rotation entries into single stretched span entries
--- when owned stock is lower than needed so builds can complete with fewer placements + ScalingTool.
+-- [OPT] Compress collinear runs of same-block, same-rotation entries into single stretched
+-- span entries when owned stock is lower than needed. Now buckets candidates by block name
+-- and rotation first, so comparisons happen within like-groups instead of all-vs-all (O(n^2) -> O(n*k)).
 local function buildSpanCompressedEntries(entries)
 	local neededByBlock = {}
 	for _, item in ipairs(entries) do
@@ -641,11 +675,36 @@ local function buildSpanCompressedEntries(entries)
 		end
 	end
 
+	-- Bucket indices by (block, rounded rotation) so run-candidates are pre-filtered
+	local buckets = {}
+	local nonSeeds = {}
+	local maybeYield = newYielder()
+	local scannedCount = 0
+	for i, item in ipairs(entries) do
+		scannedCount += 1
+		if scannedCount % 8192 == 0 then
+			maybeYield()
+		end
+		if item.isFunction then
+			nonSeeds[i] = true
+		else
+			local rx, ry, rz = item.cf.Rotation:ToEulerAnglesXYZ()
+			local rotKey = string.format("%.3f;%.3f;%.3f", rx, ry, rz)
+			local key = item.block .. "\0" .. rotKey
+			local list = buckets[key]
+			if not list then
+				list = {}
+				buckets[key] = list
+			end
+			table.insert(list, i)
+		end
+	end
+
 	local consumed = {}
 	local out = {}
 	local compressedRuns = 0
 
-	local function tryMergeAxis(seedIdx, axisKey)
+	local function tryMergeAxis(seedIdx, axisKey, bucketIdxList)
 		local seed = entries[seedIdx]
 		if consumed[seedIdx] or seed.isFunction then return nil end
 
@@ -661,23 +720,21 @@ local function buildSpanCompressedEntries(entries)
 		local minCoord = seedPos[axisKey] - seedSize[axisKey] * 0.5
 		local maxCoord = seedPos[axisKey] + seedSize[axisKey] * 0.5
 
-		for j = 1, #entries do
+		for _, j in ipairs(bucketIdxList) do
 			if j ~= seedIdx and not consumed[j] then
 				local cand = entries[j]
-				if not cand.isFunction and cand.block == seed.block and cand.cf.Rotation == seedRot then
-					local cPos = cand.cf.Position
-					local cSize = cand.size
-					if nearlyEqual(cPos[otherA], seedPos[otherA])
-						and nearlyEqual(cPos[otherB], seedPos[otherB])
-						and nearlyEqual(cSize[otherA], seedSize[otherA])
-						and nearlyEqual(cSize[otherB], seedSize[otherB]) then
-						local cMin = cPos[axisKey] - cSize[axisKey] * 0.5
-						local cMax = cPos[axisKey] + cSize[axisKey] * 0.5
-						if cMin <= maxCoord + SPAN_TOLERANCE and cMax >= minCoord - SPAN_TOLERANCE then
-							table.insert(runIndices, j)
-							if cMin < minCoord then minCoord = cMin end
-							if cMax > maxCoord then maxCoord = cMax end
-						end
+				local cPos = cand.cf.Position
+				local cSize = cand.size
+				if nearlyEqual(cPos[otherA], seedPos[otherA])
+					and nearlyEqual(cPos[otherB], seedPos[otherB])
+					and nearlyEqual(cSize[otherA], seedSize[otherA])
+					and nearlyEqual(cSize[otherB], seedSize[otherB]) then
+					local cMin = cPos[axisKey] - cSize[axisKey] * 0.5
+					local cMax = cPos[axisKey] + cSize[axisKey] * 0.5
+					if cMin <= maxCoord + SPAN_TOLERANCE and cMax >= minCoord - SPAN_TOLERANCE then
+						table.insert(runIndices, j)
+						if cMin < minCoord then minCoord = cMin end
+						if cMax > maxCoord then maxCoord = cMax end
 					end
 				end
 			end
@@ -718,11 +775,18 @@ local function buildSpanCompressedEntries(entries)
 
 	for i, item in ipairs(entries) do
 		if not consumed[i] then
-			local owned = getBlockCount(item.block)
-			local needed = neededByBlock[item.block] or 0
 			local merged = nil
-			if not item.isFunction and owned < needed then
-				merged = tryMergeAxis(i, "X") or tryMergeAxis(i, "Y") or tryMergeAxis(i, "Z")
+			if not item.isFunction then
+				local owned = getBlockCount(item.block)
+				local needed = neededByBlock[item.block] or 0
+				if owned < needed then
+					local rx, ry, rz = item.cf.Rotation:ToEulerAnglesXYZ()
+					local rotKey = string.format("%.3f;%.3f;%.3f", rx, ry, rz)
+					local bucketIdxList = buckets[item.block .. "\0" .. rotKey] or {}
+					merged = tryMergeAxis(i, "X", bucketIdxList)
+						or tryMergeAxis(i, "Y", bucketIdxList)
+						or tryMergeAxis(i, "Z", bucketIdxList)
+				end
 			end
 			if merged then
 				table.insert(out, merged)
@@ -744,7 +808,7 @@ local function cellKeyFromPos(pos)
 	return string.format("%d:%d:%d", cx, cy, cz)
 end
 
-local function buildCandidateCache(zone, statusLabel)
+local function buildCandidateCache(zone, statusText)
 	local byName = {}
 	local byCellAndName = {}
 	local roots = {}
@@ -756,6 +820,7 @@ local function buildCandidateCache(zone, statusLabel)
 		table.insert(roots, zone)
 	end
 
+	local maybeYield = newYielder()
 	local scanned = 0
 	for _, root in ipairs(roots) do
 		for _, desc in ipairs(root:GetDescendants()) do
@@ -788,11 +853,11 @@ local function buildCandidateCache(zone, statusLabel)
 					table.insert(cellList, rec)
 
 					scanned += 1
-					if scanned % CACHE_YIELD_EVERY == 0 then
-						if statusLabel then
-							statusLabel.Text = string.format("Indexing parts: %d...", scanned)
+					if scanned % 512 == 0 then
+						if statusText then
+							statusText.Text = string.format("Indexing parts: %d...", scanned)
 						end
-						RunService.Heartbeat:Wait()
+						maybeYield()
 					end
 				end
 			end
@@ -921,10 +986,10 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 end
 
 -- Batch 3: Properties & Scaling (Skips Scaling When Size Already Matches + Infinite Scalable Fallback)
-local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
+local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusText)
 	local total = #entries
 	if total == 0 then return end
-	local cache = sharedCache or buildCandidateCache(zone, statusLabel)
+	local cache = sharedCache or buildCandidateCache(zone, statusText)
 	local scaleRF = scaleTool and scaleTool:FindFirstChild("RF")
 	local activeScale = 0
 	local retriedScalable = {}
@@ -984,8 +1049,8 @@ local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boun
 		end
 
 		if idx % PROPERTY_YIELD_EVERY == 0 then
-			if statusLabel then
-				statusLabel.Text = string.format("Batch 3/4 Props: %d/%d", idx, total)
+			if statusText then
+				statusText.Text = string.format("Batch 3/4 Props: %d/%d", idx, total)
 			end
 			RunService.Heartbeat:Wait()
 		end
@@ -1042,37 +1107,45 @@ end
 -- =========================================================================
 -- EXTRACTED LOADER (Parsers, Normalizers, Cache & Block List)
 -- =========================================================================
+
+-- [OPT] Weak-keyed cache: per-record lowercase alias index, built once per table
+-- instead of being rebuilt on every pickField miss.
+local KEY_METAS = setmetatable({}, { __mode = "k" })
+
 local function pickField(tbl, keys)
 	if type(tbl) ~= "table" then return nil end
-	for _, key in ipairs(keys) do
-		if tbl[key] ~= nil then
-			return tbl[key]
+	for i = 1, #keys do
+		local v = tbl[keys[i]]
+		if v ~= nil then
+			return v
 		end
 	end
-	local lowerMap = {}
-	for k, v in pairs(tbl) do
-		if type(k) == "string" then
-			lowerMap[string.lower(k)] = v
+	local meta = KEY_METAS[tbl]
+	if meta == nil then
+		meta = {}
+		for k, v in pairs(tbl) do
+			if type(k) == "string" then
+				meta[string.lower(k)] = v
+			end
 		end
+		KEY_METAS[tbl] = meta
 	end
-	for _, key in ipairs(keys) do
-		local found = lowerMap[string.lower(key)]
-		if found ~= nil then
-			return found
+	for i = 1, #keys do
+		local v = meta[string.lower(keys[i])]
+		if v ~= nil then
+			return v
 		end
 	end
 	return nil
 end
 
-local function parseBoolFlexible(val)
-	if type(val) == "boolean" then return val end
-	if type(val) == "number" then return val ~= 0 end
-	if type(val) == "string" then
-		local s = string.lower(val:match("^%s*(.-)%s*$") or "")
-		if s == "true" or s == "1" or s == "yes" or s == "on" then
-			return true
-		elseif s == "false" or s == "0" or s == "no" or s == "off" then
-			return false
+-- [OPT] Single-match CSV: "x,y,z" with zero allocations
+local function fastCsv3(s)
+	local a, b, c = s:match("^([^,]+),([^,]+),([^,]+)$")
+	if a then
+		local x, y, z = tonumber(a), tonumber(b), tonumber(c)
+		if x and y and z then
+			return Vector3.new(x, y, z)
 		end
 	end
 	return nil
@@ -1082,16 +1155,10 @@ local function parseCsv3(val)
 	if typeof(val) == "Vector3" then return val end
 	if typeof(val) == "CFrame" then return val.Position end
 	if type(val) == "string" then
+		local direct = fastCsv3(val)
+		if direct then return direct end
 		local cleaned = val:gsub("^[Vv]ector3%.new%s*%(", ""):gsub("%)$", ""):gsub("[%(%)%[%]]", "")
-		local parts = string.split(cleaned, ",")
-		if #parts >= 3 then
-			local x = tonumber(parts[1]:match("^%s*(.-)%s*$"))
-			local y = tonumber(parts[2]:match("^%s*(.-)%s*$"))
-			local z = tonumber(parts[3]:match("^%s*(.-)%s*$"))
-			if x and y and z then
-				return Vector3.new(x, y, z)
-			end
-		end
+		return fastCsv3(cleaned)
 	elseif type(val) == "table" then
 		local x = tonumber(val[1] or val.x or val.X)
 		local y = tonumber(val[2] or val.y or val.Y)
@@ -1243,6 +1310,20 @@ local function normalizePartRecord(part, fallbackBlockName, fallbackId)
 	}
 end
 
+local function parseBoolFlexible(val)
+	if type(val) == "boolean" then return val end
+	if type(val) == "number" then return val ~= 0 end
+	if type(val) == "string" then
+		local s = string.lower(val:match("^%s*(.-)%s*$") or "")
+		if s == "true" or s == "1" or s == "yes" or s == "on" then
+			return true
+		elseif s == "false" or s == "0" or s == "no" or s == "off" then
+			return false
+		end
+	end
+	return nil
+end
+
 local function extractBindings(rawTable)
 	if type(rawTable) ~= "table" then return {} end
 	local rawBinds = pickField(rawTable, { "Bindings", "bindings", "Connections", "connections", "Links", "links", "Wiring", "wiring" })
@@ -1256,19 +1337,96 @@ local function extractBindings(rawTable)
 	return out
 end
 
+-- [OPT] Dedicated fast path for the v2 format (own exports, presets, most saves).
+-- Skips alias resolution entirely; falls back to the tolerant parser for odd entries.
+local function csvToColor(s)
+	local v = fastCsv3(s)
+	if v then
+		return Color3.new(math.clamp(v.X, 0, 1), math.clamp(v.Y, 0, 1), math.clamp(v.Z, 0, 1))
+	end
+	return nil
+end
+
+local function tryNormalizeV2Fast(rawData)
+	local groups = type(rawData) == "table" and rawData.b
+	if type(groups) ~= "table" then return nil end
+
+	local out = {}
+	local autoId = 1
+
+	for bName, list in pairs(groups) do
+		if type(bName) == "string" and bName ~= "" and type(list) == "table" then
+			local isFn = isFunctionBlockName(bName) -- computed once per block type
+			for _, e in ipairs(list) do
+				if type(e) == "table" then
+					local item = nil
+					if type(e.p) == "string" and type(e.sz) == "string" then
+						local pos = fastCsv3(e.p)
+						local size = fastCsv3(e.sz)
+						if pos and size then
+							local rot = (type(e.r) == "string" and fastCsv3(e.r)) or Vector3.zero
+							local color = (type(e.cl) == "string" and csvToColor(e.cl)) or nil
+							item = {
+								id = math.floor(tonumber(e.i) or autoId),
+								block = bName,
+								isFunction = isFn,
+								cf = CFrame.new(pos) * CFrame.Angles(
+									math.rad(rot.X), math.rad(rot.Y), math.rad(rot.Z)),
+								size = size,
+								props = {
+									Color = color,
+									Anchored = (e.a ~= nil) and (e.a == true) or true,
+									Transparency = tonumber(e.tr),
+									CanCollide = (e.cc ~= false),
+									CastShadow = (e.ss ~= false),
+									Material = nil,
+								},
+							}
+						end
+					end
+					if not item then
+						-- unusual entry shape: fall back to the tolerant parser
+						item = normalizePartRecord(e, bName, autoId)
+					end
+					if item then
+						table.insert(out, item)
+						autoId += 1
+					end
+				end
+			end
+		end
+	end
+
+	if #out == 0 then return nil end
+	table.sort(out, function(a, b)
+		if a.id == b.id then
+			return a.block < b.block
+		end
+		return a.id < b.id
+	end)
+	return out
+end
+
 local function normalizeUniversalBuild(rawData)
 	if type(rawData) ~= "table" then return nil, nil end
 
+	-- [OPT] Fast path first: v2-shaped data (own exports/presets) skips alias machinery
+	local fast = tryNormalizeV2Fast(rawData)
+	if fast then
+		return fast, extractBindings(rawData)
+	end
+
 	local normalized = {}
 	local autoId = 1
+	local maybeYield = newYielder()
 
 	local function pushPart(partTbl, fallbackBlock)
 		local item = normalizePartRecord(partTbl, fallbackBlock, autoId)
 		if item then
 			autoId += 1
 			table.insert(normalized, item)
-			if #normalized % 2500 == 0 then
-				RunService.Heartbeat:Wait()
+			if #normalized % 8192 == 0 then
+				maybeYield()
 			end
 		end
 	end
@@ -1276,14 +1434,14 @@ local function normalizeUniversalBuild(rawData)
 	local keyedGroups = pickField(rawData, { "b", "blocksByType", "BlocksByType", "groups", "Groups" })
 	if type(keyedGroups) == "table" then
 		for blockKey, groupVal in pairs(keyedGroups) do
-			if type(blockKey) == "string" and blockKey ~= "" and type(groupVal) == "table" then
-				if #groupVal > 0 then
-					for _, partEntry in ipairs(groupVal) do
-						pushPart(partEntry, blockKey)
-					end
-				else
-					pushPart(groupVal, blockKey)
+			if not (type(blockKey) == "string" and blockKey ~= "" and type(groupVal) == "table") then
+				-- skip malformed groups (fast path already covered well-formed v2 groups)
+			elseif #groupVal > 0 then
+				for _, partEntry in ipairs(groupVal) do
+					pushPart(partEntry, blockKey)
 				end
+			else
+				pushPart(groupVal, blockKey)
 			end
 		end
 	end
@@ -1453,6 +1611,7 @@ local function invalidateBuildCache(fileChoice)
 	else
 		table.clear(parsedBuildCache)
 	end
+	table.clear(blockCountMemo) -- [OPT] stock counts change over time / after dupes
 end
 
 local function loadBuildData(fileChoice, forceReload)
@@ -1744,30 +1903,31 @@ local function ensureManualDraggers(pivotPos, onDragDelta)
 	updateDraggerTransforms(pivotPos)
 end
 
-local function updatePreviewTransformsOnly(statusLabel)
+local function updatePreviewTransformsOnly(statusText)
 	if not previewEnabled or not previewFolder or #previewEntriesCache == 0 then
 		return false
 	end
 
 	currentPlotOriginCF = getPlotOriginCFrame()
+	local maybeYield = newYielder()
 	for idx, rec in ipairs(previewEntriesCache) do
 		if rec.obj and rec.obj.Parent then
 			local anchoredCF = getAnchoredCFrame(rec.item, currentPlotOriginCF, currentBoundsCenter)
 			rec.lastCF = applyPreviewTransformToObject(rec.obj, anchoredCF, rec.item.size, rec.entryColor, false, rec.lastCF)
 		end
-		if idx % 300 == 0 then
-			RunService.Heartbeat:Wait()
+		if idx % 1024 == 0 then
+			maybeYield()
 		end
 	end
 
 	local pivotPos = (currentPlotOriginCF * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
 	ensureManualDraggers(pivotPos, function(deltaStuds)
 		nudgeOffset += deltaStuds
-		updatePreviewTransformsOnly(statusLabel)
+		updatePreviewTransformsOnly(statusText)
 	end)
 
-	if statusLabel then
-		statusLabel.Text = string.format(
+	if statusText then
+		statusText.Text = string.format(
 			"Preview (%d) | Nudge: %.1f, %.1f, %.1f",
 			#previewEntriesCache, nudgeOffset.X, nudgeOffset.Y, nudgeOffset.Z
 		)
@@ -1775,13 +1935,13 @@ local function updatePreviewTransformsOnly(statusLabel)
 	return true
 end
 
-local function refreshPreview(statusLabel, forceRebuildInstances)
+local function refreshPreview(statusText, forceRebuildInstances)
 	if not previewEnabled or selectedFile == "None" then
 		clearPreview()
 		return
 	end
 	if not forceRebuildInstances and previewFolder and #previewEntriesCache > 0 then
-		if updatePreviewTransformsOnly(statusLabel) then
+		if updatePreviewTransformsOnly(statusText) then
 			return
 		end
 	end
@@ -1789,8 +1949,8 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 	clearPreview()
 	local entries = loadBuildData(selectedFile)
 	if not entries or #entries == 0 then
-		if statusLabel then
-			statusLabel.Text = "Status: Nothing to preview"
+		if statusText then
+			statusText.Text = "Status: Nothing to preview"
 		end
 		return
 	end
@@ -1810,6 +1970,7 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 		end
 	end
 
+	local maybeYield = newYielder()
 	for i, item in ipairs(entries) do
 		local anchoredCF = getAnchoredCFrame(item, currentPlotOriginCF, currentBoundsCenter)
 		local entryColor = item.props and item.props.Color or nil
@@ -1835,19 +1996,19 @@ local function refreshPreview(statusLabel, forceRebuildInstances)
 			lastCF = anchoredCF,
 		})
 
-		if i % 250 == 0 then
-			RunService.Heartbeat:Wait()
+		if i % 1024 == 0 then
+			maybeYield()
 		end
 	end
 
 	local pivotPos = (currentPlotOriginCF * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
 	ensureManualDraggers(pivotPos, function(deltaStuds)
 		nudgeOffset += deltaStuds
-		updatePreviewTransformsOnly(statusLabel)
+		updatePreviewTransformsOnly(statusText)
 	end)
 
-	if statusLabel then
-		statusLabel.Text = string.format(
+	if statusText then
+		statusText.Text = string.format(
 			"Preview (%d) | Nudge: %.1f, %.1f, %.1f",
 			#entries, nudgeOffset.X, nudgeOffset.Y, nudgeOffset.Z
 		)
@@ -2035,7 +2196,8 @@ contentScroll.ScrollingDirection = Enum.ScrollingDirection.Y
 contentScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
 contentScroll.Parent = mainFrame
 
-local statusLabel = Instance.new("TextLabel")
+-- [FIX] statusLabel was forward-declared at the top; no `local` keyword here
+statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -16, 0, 24)
 statusLabel.Position = UDim2.new(0, 8, 1, -28)
 statusLabel.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
@@ -2498,6 +2660,28 @@ for _, spec in ipairs(rotSpecs) do
 	end)
 end
 
+-- [NEW] Reset accumulated nudge/rotation transform
+local resetTransformBtn = Instance.new("TextButton")
+resetTransformBtn.Name = "ResetTransformButton"
+resetTransformBtn.Size = UDim2.new(1, 0, 0, 28)
+resetTransformBtn.BackgroundColor3 = Color3.fromRGB(48, 62, 90)
+resetTransformBtn.Font = Enum.Font.GothamBold
+resetTransformBtn.TextSize = 11
+resetTransformBtn.TextColor3 = Color3.fromRGB(230, 244, 255)
+resetTransformBtn.Text = "Reset Transform (Nudge + Rotation)"
+resetTransformBtn.LayoutOrder = 6
+resetTransformBtn.Parent = previewPage
+corner(resetTransformBtn, 6)
+
+resetTransformBtn.MouseButton1Click:Connect(function()
+	nudgeOffset = Vector3.zero
+	previewRotation = CFrame.identity
+	if previewEnabled then
+		refreshPreview(statusLabel, false)
+	end
+	statusLabel.Text = "Status: Transform reset"
+end)
+
 previewToggleBtn.MouseButton1Click:Connect(function()
 	previewEnabled = not previewEnabled
 	if previewEnabled then
@@ -2716,14 +2900,15 @@ local function runAutoBuild()
 
 	local staticEntries = {}
 	local functionEntries = {}
+	local maybeYield = newYielder()
 	for i, item in ipairs(entries) do
 		if item.isFunction then
 			table.insert(functionEntries, item)
 		else
 			table.insert(staticEntries, item)
 		end
-		if i % 4000 == 0 then
-			RunService.Heartbeat:Wait()
+		if i % 8192 == 0 then
+			maybeYield()
 		end
 	end
 
@@ -2804,6 +2989,10 @@ toggleBtn.MouseButton1Click:Connect(function()
 		autoBuildRunning = false
 		toggleBtn.Text = "Stopping..."
 	else
+		-- [OPT] transform-only update instead of forcing a full preview rebuild on start
+		if previewEnabled then
+			refreshPreview(statusLabel, false)
+		end
 		setButtonState(true)
 		task.spawn(runAutoBuild)
 	end
