@@ -26,7 +26,11 @@ local SCALE_DUPE_MIN_SIZE = 0.05
 local SPAN_TOLERANCE = 0.15
 
 -- Forward declarations
-local statusLabel = nil -- assigned in UI section
+local statusLabel = nil
+local toggleBtn = nil
+local blockListDropdown = nil
+local fileDropdown = nil
+local fileList = nil
 
 -- State
 local autoBuildRunning = false
@@ -384,7 +388,7 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
 			},
 		}
 		pcall(function()
-			queueRF:FireServer(unpack(args))
+			queueRF:FireServer(table.unpack(args))
 		end)
 	end
 
@@ -904,7 +908,7 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 end
 
 -- Adaptive-Concurrency Batch Runner: starts small, ramps workers while the server
--- is accepting placements, freezes growth when the failure ratio climbs.
+-- is accepting placements and the rate is under target, freezes growth when failures climb.
 local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache, onItemDone)
 	local total = #items
 	if total == 0 then return 0, 0 end
@@ -961,8 +965,6 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 		task.spawn(workerLoop)
 	end
 
-	-- Adaptive supervisor: measures per-window success rate and failure ratio,
-	-- ramps workers only while the rate is under the target and failures stay low
 	local lastUiClock = 0
 	local lastWinOk, lastWinFail = 0, 0
 	local lastWinClock = os.clock()
@@ -2101,791 +2103,20 @@ UserInputService.InputEnded:Connect(function(input)
 	end
 end)
 
--- UI
-local playerGui = player:WaitForChild("PlayerGui")
-if playerGui:FindFirstChild("AutoBuilderMobileUI") then
-	playerGui.AutoBuilderMobileUI:Destroy()
-end
-
-local screenGui = Instance.new("ScreenGui")
-screenGui.Name = "AutoBuilderMobileUI"
-screenGui.ResetOnSpawn = false
-screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-screenGui.Parent = playerGui
-
-local function corner(parent, radius)
-	local c = Instance.new("UICorner")
-	c.CornerRadius = UDim.new(0, radius)
-	c.Parent = parent
-	return c
-end
-
-local EXPANDED_SIZE = UDim2.new(0, 295, 0, 340)
-local COLLAPSED_SIZE = UDim2.new(0, 295, 0, 44)
-
-local mainFrame = Instance.new("Frame")
-mainFrame.Name = "MainFrame"
-mainFrame.Size = EXPANDED_SIZE
-mainFrame.Position = UDim2.new(0.5, -147, 0.14, 0)
-mainFrame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
-mainFrame.BorderSizePixel = 0
-mainFrame.Active = true
-mainFrame.Parent = screenGui
-corner(mainFrame, 12)
-
-local stroke = Instance.new("UIStroke")
-stroke.Color = Color3.fromRGB(65, 72, 88)
-stroke.Thickness = 1.5
-stroke.Parent = mainFrame
-
-local header = Instance.new("Frame")
-header.Name = "Header"
-header.Size = UDim2.new(1, 0, 0, 40)
-header.BackgroundColor3 = Color3.fromRGB(34, 38, 48)
-header.BorderSizePixel = 0
-header.Active = true
-header.Parent = mainFrame
-corner(header, 12)
-
-local titleLabel = Instance.new("TextLabel")
-titleLabel.Size = UDim2.new(1, -86, 1, 0)
-titleLabel.Position = UDim2.new(0, 12, 0, 0)
-titleLabel.BackgroundTransparency = 1
-titleLabel.Font = Enum.Font.GothamBold
-titleLabel.TextSize = 15
-titleLabel.TextXAlignment = Enum.TextXAlignment.Left
-titleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
-titleLabel.Text = "Auto Builder"
-titleLabel.Parent = header
-
-local refreshBtn = Instance.new("TextButton")
-refreshBtn.Size = UDim2.new(0, 32, 0, 28)
-refreshBtn.Position = UDim2.new(1, -72, 0.5, -14)
-refreshBtn.BackgroundColor3 = Color3.fromRGB(50, 56, 70)
-refreshBtn.Font = Enum.Font.GothamBold
-refreshBtn.TextSize = 14
-refreshBtn.TextColor3 = Color3.fromRGB(220, 228, 240)
-refreshBtn.Text = "↻"
-refreshBtn.Parent = header
-corner(refreshBtn, 7)
-
-local collapseBtn = Instance.new("TextButton")
-collapseBtn.Size = UDim2.new(0, 32, 0, 28)
-collapseBtn.Position = UDim2.new(1, -36, 0.5, -14)
-collapseBtn.BackgroundColor3 = Color3.fromRGB(50, 56, 70)
-collapseBtn.Font = Enum.Font.GothamBold
-collapseBtn.TextSize = 15
-collapseBtn.TextColor3 = Color3.fromRGB(220, 228, 240)
-collapseBtn.Text = "–"
-collapseBtn.Parent = header
-corner(collapseBtn, 7)
-
-do
-	local dragging = false
-	local dragStart, startPos
-	local function isPointer(input)
-		return input.UserInputType == Enum.UserInputType.Touch
-			or input.UserInputType == Enum.UserInputType.MouseButton1
-	end
-
-	header.InputBegan:Connect(function(input)
-		if isPointer(input) then
-			dragging = true
-			dragStart = input.Position
-			startPos = mainFrame.Position
-		end
-	end)
-
-	UserInputService.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.Touch
-			or input.UserInputType == Enum.UserInputType.MouseMovement) then
-			local delta = input.Position - dragStart
-			mainFrame.Position = UDim2.new(
-				startPos.X.Scale, startPos.X.Offset + delta.X,
-				startPos.Y.Scale, startPos.Y.Offset + delta.Y
-			)
-		end
-	end)
-
-	UserInputService.InputEnded:Connect(function(input)
-		if isPointer(input) then
-			dragging = false
-		end
-	end)
-end
-
-local tabBar = Instance.new("Frame")
-tabBar.Name = "TabBar"
-tabBar.Size = UDim2.new(1, -16, 0, 30)
-tabBar.Position = UDim2.new(0, 8, 0, 44)
-tabBar.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
-tabBar.BorderSizePixel = 0
-tabBar.Parent = mainFrame
-corner(tabBar, 8)
-
-local tabLayout = Instance.new("UIListLayout")
-tabLayout.FillDirection = Enum.FillDirection.Horizontal
-tabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
-tabLayout.Padding = UDim.new(0, 4)
-tabLayout.Parent = tabBar
-
-local contentScroll = Instance.new("ScrollingFrame")
-contentScroll.Name = "ContentScroll"
-contentScroll.Size = UDim2.new(1, -16, 1, -110)
-contentScroll.Position = UDim2.new(0, 8, 0, 78)
-contentScroll.BackgroundTransparency = 1
-contentScroll.BorderSizePixel = 0
-contentScroll.ScrollBarThickness = 4
-contentScroll.ScrollingDirection = Enum.ScrollingDirection.Y
-contentScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
-contentScroll.Parent = mainFrame
-
-statusLabel = Instance.new("TextLabel")
-statusLabel.Size = UDim2.new(1, -16, 0, 24)
-statusLabel.Position = UDim2.new(0, 8, 1, -28)
-statusLabel.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
-statusLabel.Font = Enum.Font.Gotham
-statusLabel.TextSize = 11
-statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
-statusLabel.TextColor3 = Color3.fromRGB(175, 188, 210)
-statusLabel.Text = "Status: Idle"
-statusLabel.Parent = mainFrame
-corner(statusLabel, 7)
-
-local collapsed = false
-collapseBtn.MouseButton1Click:Connect(function()
-	collapsed = not collapsed
-	tabBar.Visible = not collapsed
-	contentScroll.Visible = not collapsed
-	statusLabel.Visible = not collapsed
-	collapseBtn.Text = collapsed and "+" or "–"
-	mainFrame.Size = collapsed and COLLAPSED_SIZE or EXPANDED_SIZE
-end)
-
-local buildPage = Instance.new("Frame")
-buildPage.Name = "BuildPage"
-buildPage.Size = UDim2.new(1, -6, 0, 0)
-buildPage.BackgroundTransparency = 1
-buildPage.Visible = true
-buildPage.Parent = contentScroll
-
-local buildLayout = Instance.new("UIListLayout")
-buildLayout.Padding = UDim.new(0, 7)
-buildLayout.SortOrder = Enum.SortOrder.LayoutOrder
-buildLayout.Parent = buildPage
-
-local previewPage = Instance.new("Frame")
-previewPage.Name = "PreviewPage"
-previewPage.Size = UDim2.new(1, -6, 0, 0)
-previewPage.BackgroundTransparency = 1
-previewPage.Visible = false
-previewPage.Parent = contentScroll
-
-local previewLayout = Instance.new("UIListLayout")
-previewLayout.Padding = UDim.new(0, 6)
-previewLayout.SortOrder = Enum.SortOrder.LayoutOrder
-previewLayout.Parent = previewPage
-
-local savePage = Instance.new("Frame")
-savePage.Name = "SavePage"
-savePage.Size = UDim2.new(1, -6, 0, 0)
-savePage.BackgroundTransparency = 1
-savePage.Visible = false
-savePage.Parent = contentScroll
-
-local saveLayout = Instance.new("UIListLayout")
-saveLayout.Padding = UDim.new(0, 7)
-saveLayout.SortOrder = Enum.SortOrder.LayoutOrder
-saveLayout.Parent = savePage
-
-local pages = {
-	Build = buildPage,
-	Preview = previewPage,
-	Save = savePage,
-}
-
-local tabLayouts = {
-	Build = buildLayout,
-	Preview = previewLayout,
-	Save = saveLayout,
-}
-
-local tabButtons = {}
-
-local function selectTab(tabName)
-	for name, page in pairs(pages) do
-		page.Visible = (name == tabName)
-	end
-	for name, btn in pairs(tabButtons) do
-		local active = (name == tabName)
-		btn.BackgroundColor3 = active and Color3.fromRGB(62, 108, 185) or Color3.fromRGB(40, 45, 58)
-		btn.TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(190, 200, 220)
-	end
-	local activePage = pages[tabName]
-	local activeLayout = tabLayouts[tabName]
-	if activePage and activeLayout then
-		local h = activeLayout.AbsoluteContentSize.Y + 8
-		activePage.Size = UDim2.new(1, -6, 0, h)
-		contentScroll.CanvasSize = UDim2.new(0, 0, 0, h + 6)
-	end
-end
-
-for idx, name in ipairs({ "Build", "Preview", "Save" }) do
-	local tBtn = Instance.new("TextButton")
-	tBtn.Name = "Tab_" .. name
-	tBtn.Size = UDim2.new(0.315, 0, 0, 24)
-	tBtn.Position = UDim2.new(0, 0, 0.5, -12)
-	tBtn.LayoutOrder = idx
-	tBtn.BackgroundColor3 = Color3.fromRGB(40, 45, 58)
-	tBtn.Font = Enum.Font.GothamBold
-	tBtn.TextSize = 11
-	tBtn.TextColor3 = Color3.fromRGB(190, 200, 220)
-	tBtn.Text = name
-	tBtn.Parent = tabBar
-	corner(tBtn, 6)
-	tabButtons[name] = tBtn
-
-	tBtn.MouseButton1Click:Connect(function()
-		selectTab(name)
-	end)
-end
-
-local function makeDropdown(parent, labelText, options, initialValue, onSelect, order)
-	local holder = Instance.new("Frame")
-	holder.Size = UDim2.new(1, 0, 0, 52)
-	holder.BackgroundTransparency = 1
-	holder.LayoutOrder = order
-	holder.ZIndex = 10 - order
-	holder.Parent = parent
-
-	local lbl = Instance.new("TextLabel")
-	lbl.Size = UDim2.new(1, 0, 0, 16)
-	lbl.BackgroundTransparency = 1
-	lbl.Font = Enum.Font.GothamMedium
-	lbl.TextSize = 11
-	lbl.TextXAlignment = Enum.TextXAlignment.Left
-	lbl.TextColor3 = Color3.fromRGB(165, 175, 195)
-	lbl.Text = labelText
-	lbl.Parent = holder
-
-	local btn = Instance.new("TextButton")
-	btn.Size = UDim2.new(1, 0, 0, 34)
-	btn.Position = UDim2.new(0, 0, 0, 18)
-	btn.BackgroundColor3 = Color3.fromRGB(38, 42, 54)
-	btn.Font = Enum.Font.GothamSemibold
-	btn.TextSize = 12
-	btn.TextColor3 = Color3.fromRGB(235, 240, 250)
-	btn.TextTruncate = Enum.TextTruncate.AtEnd
-	btn.Text = tostring(initialValue) .. "  ▾"
-	btn.Parent = holder
-	corner(btn, 7)
-
-	local menu = Instance.new("ScrollingFrame")
-	menu.Size = UDim2.new(1, 0, 0, 110)
-	menu.Position = UDim2.new(0, 0, 0, 54)
-	menu.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
-	menu.BorderSizePixel = 0
-	menu.ScrollBarThickness = 4
-	menu.Visible = false
-	menu.ZIndex = 30
-	menu.Parent = holder
-	corner(menu, 7)
-
-	local menuLayout = Instance.new("UIListLayout")
-	menuLayout.SortOrder = Enum.SortOrder.LayoutOrder
-	menuLayout.Parent = menu
-
-	local function rebuildOptions(newOpts, newSelected)
-		for _, child in ipairs(menu:GetChildren()) do
-			if child:IsA("TextButton") then
-				child:Destroy()
-			end
-		end
-		for idx, opt in ipairs(newOpts) do
-			local itemBtn = Instance.new("TextButton")
-			itemBtn.Size = UDim2.new(1, 0, 0, 30)
-			itemBtn.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
-			itemBtn.BackgroundTransparency = 0.15
-			itemBtn.Font = Enum.Font.Gotham
-			itemBtn.TextSize = 11
-			itemBtn.TextColor3 = Color3.fromRGB(225, 232, 245)
-			itemBtn.TextTruncate = Enum.TextTruncate.AtEnd
-			itemBtn.Text = tostring(opt)
-			itemBtn.LayoutOrder = idx
-			itemBtn.ZIndex = 31
-			itemBtn.Parent = menu
-
-			itemBtn.MouseButton1Click:Connect(function()
-				btn.Text = tostring(opt) .. "  ▾"
-				menu.Visible = false
-				if onSelect then
-					onSelect(opt)
-				end
-			end)
-		end
-		menu.CanvasSize = UDim2.new(0, 0, 0, #newOpts * 30)
-		if newSelected ~= nil then
-			btn.Text = tostring(newSelected) .. "  ▾"
-		end
-	end
-
-	rebuildOptions(options, initialValue)
-	btn.MouseButton1Click:Connect(function()
-		menu.Visible = not menu.Visible
-	end)
-
-	return {
-		setValue = function(val)
-			btn.Text = tostring(val) .. "  ▾"
-		end,
-		refresh = rebuildOptions,
-	}
-end
-
--- 1) BUILD TAB
-local fileList = getBuildFiles()
-selectedFile = fileList[1] or "None"
-local initialBlockOpts = getFileBlockList(selectedFile)
-selectedBlockEntry = initialBlockOpts[1] or "No blocks in file"
-
-local blockListDropdown = makeDropdown(buildPage, "Required Blocks", initialBlockOpts, selectedBlockEntry, function(choice)
-	selectedBlockEntry = choice
-end, 2)
-
-local function syncBlockListFromFile(forceRebuildPreview)
-	local opts = getFileBlockList(selectedFile)
-	selectedBlockEntry = opts[1] or "No blocks in file"
-	blockListDropdown.refresh(opts, selectedBlockEntry)
-	refreshPreview(statusLabel, forceRebuildPreview == true)
-end
-
-local fileDropdown = makeDropdown(buildPage, "Build File", fileList, selectedFile, function(choice)
-	selectedFile = choice
-	syncBlockListFromFile(true)
-end, 1)
-
-local scaleDupeBtn = Instance.new("TextButton")
-scaleDupeBtn.Name = "ScaleDupeToggle"
-scaleDupeBtn.Size = UDim2.new(1, 0, 0, 30)
-scaleDupeBtn.BackgroundColor3 = Color3.fromRGB(58, 92, 148)
-scaleDupeBtn.Font = Enum.Font.GothamBold
-scaleDupeBtn.TextSize = 11
-scaleDupeBtn.TextColor3 = Color3.fromRGB(235, 244, 255)
-scaleDupeBtn.Text = "Span-Stretch Dupe: ON"
-scaleDupeBtn.LayoutOrder = 3
-scaleDupeBtn.Parent = buildPage
-corner(scaleDupeBtn, 7)
-
-scaleDupeBtn.MouseButton1Click:Connect(function()
-	scaleDupeEnabled = not scaleDupeEnabled
-	scaleDupeBtn.Text = scaleDupeEnabled and "Span-Stretch Dupe: ON" or "Span-Stretch Dupe: OFF"
-	scaleDupeBtn.BackgroundColor3 = scaleDupeEnabled and Color3.fromRGB(58, 92, 148) or Color3.fromRGB(48, 52, 62)
-end)
-
-local infBlocksBtn = Instance.new("TextButton")
-infBlocksBtn.Name = "InfiniteBlocksToggle"
-infBlocksBtn.Size = UDim2.new(1, 0, 0, 30)
-infBlocksBtn.BackgroundColor3 = Color3.fromRGB(48, 52, 62)
-infBlocksBtn.Font = Enum.Font.GothamBold
-infBlocksBtn.TextSize = 11
-infBlocksBtn.TextColor3 = Color3.fromRGB(235, 244, 255)
-infBlocksBtn.Text = "Infinite Blocks: OFF"
-infBlocksBtn.LayoutOrder = 4
-infBlocksBtn.Parent = buildPage
-corner(infBlocksBtn, 7)
-
-infBlocksBtn.MouseButton1Click:Connect(function()
-	infiniteBlocksEnabled = not infiniteBlocksEnabled
-	infBlocksBtn.Text = infiniteBlocksEnabled and "Infinite Blocks: ON" or "Infinite Blocks: OFF"
-	infBlocksBtn.BackgroundColor3 = infiniteBlocksEnabled and Color3.fromRGB(115, 72, 175) or Color3.fromRGB(48, 52, 62)
-end)
-
-local toggleBtn = Instance.new("TextButton")
-toggleBtn.Name = "StartStopAutoBuild"
-toggleBtn.Size = UDim2.new(1, 0, 0, 38)
-toggleBtn.BackgroundColor3 = Color3.fromRGB(42, 145, 95)
-toggleBtn.Font = Enum.Font.GothamBold
-toggleBtn.TextSize = 13
-toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-toggleBtn.Text = "Start Build"
-toggleBtn.LayoutOrder = 5
-toggleBtn.Parent = buildPage
-corner(toggleBtn, 8)
-
--- 2) PREVIEW TAB
-local previewToggleBtn = Instance.new("TextButton")
-previewToggleBtn.Name = "PreviewButton"
-previewToggleBtn.Size = UDim2.new(1, 0, 0, 30)
-previewToggleBtn.BackgroundColor3 = Color3.fromRGB(55, 105, 175)
-previewToggleBtn.Font = Enum.Font.GothamBold
-previewToggleBtn.TextSize = 12
-previewToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-previewToggleBtn.Text = "Toggle Preview (Draggers)"
-previewToggleBtn.LayoutOrder = 1
-previewToggleBtn.Parent = previewPage
-corner(previewToggleBtn, 7)
-
-local nudgeGrid = Instance.new("Frame")
-nudgeGrid.Size = UDim2.new(1, 0, 0, 50)
-nudgeGrid.BackgroundTransparency = 1
-nudgeGrid.LayoutOrder = 2
-nudgeGrid.Parent = previewPage
-
-local gridLayout = Instance.new("UIGridLayout")
-gridLayout.CellSize = UDim2.new(0.32, 0, 0, 23)
-gridLayout.CellPadding = UDim2.new(0.02, 0, 0, 4)
-gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
-gridLayout.Parent = nudgeGrid
-
-local nudgeAmountRow = Instance.new("Frame")
-nudgeAmountRow.Size = UDim2.new(1, 0, 0, 24)
-nudgeAmountRow.BackgroundTransparency = 1
-nudgeAmountRow.LayoutOrder = 3
-nudgeAmountRow.Parent = previewPage
-
-local nudgeLbl = Instance.new("TextLabel")
-nudgeLbl.Size = UDim2.new(0.52, 0, 1, 0)
-nudgeLbl.BackgroundTransparency = 1
-nudgeLbl.Font = Enum.Font.GothamMedium
-nudgeLbl.TextSize = 11
-nudgeLbl.TextXAlignment = Enum.TextXAlignment.Left
-nudgeLbl.TextColor3 = Color3.fromRGB(175, 188, 210)
-nudgeLbl.Text = "Nudge Step"
-nudgeLbl.Parent = nudgeAmountRow
-
-local nudgeBox = Instance.new("TextBox")
-nudgeBox.Name = "NudgeAmountBox"
-nudgeBox.Size = UDim2.new(0.48, 0, 1, 0)
-nudgeBox.Position = UDim2.new(0.52, 0, 0, 0)
-nudgeBox.BackgroundColor3 = Color3.fromRGB(40, 45, 58)
-nudgeBox.Font = Enum.Font.GothamSemibold
-nudgeBox.TextSize = 11
-nudgeBox.TextColor3 = Color3.fromRGB(240, 245, 255)
-nudgeBox.Text = tostring(nudgeAmount)
-nudgeBox.ClearTextOnFocus = false
-nudgeBox.Parent = nudgeAmountRow
-corner(nudgeBox, 6)
-
-nudgeBox.FocusLost:Connect(function()
-	local parsed = tonumber(nudgeBox.Text)
-	if parsed then
-		nudgeAmount = parsed
-	else
-		nudgeBox.Text = tostring(nudgeAmount)
-	end
-end)
-
-local function applyNudge(deltaVec)
-	local step = tonumber(nudgeBox.Text) or nudgeAmount
-	nudgeAmount = step
-	nudgeBox.Text = tostring(step)
-	nudgeOffset += deltaVec * step
-	if previewEnabled then
-		refreshPreview(statusLabel, false)
-	else
-		statusLabel.Text = string.format(
-			"Nudge: %.1f, %.1f, %.1f",
-			nudgeOffset.X, nudgeOffset.Y, nudgeOffset.Z
-		)
-	end
-end
-
-local nudgeSpecs = {
-	{ label = "Up", order = 1, vec = Vector3.new(0, 1, 0) },
-	{ label = "Down", order = 2, vec = Vector3.new(0, -1, 0) },
-	{ label = "Left", order = 3, vec = Vector3.new(-1, 0, 0) },
-	{ label = "Right", order = 4, vec = Vector3.new(1, 0, 0) },
-	{ label = "Back", order = 5, vec = Vector3.new(0, 0, 1) },
-	{ label = "Forward", order = 6, vec = Vector3.new(0, 0, -1) },
-}
-
-for _, spec in ipairs(nudgeSpecs) do
-	local nBtn = Instance.new("TextButton")
-	nBtn.Name = "Nudge_" .. spec.label
-	nBtn.LayoutOrder = spec.order
-	nBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 68)
-	nBtn.Font = Enum.Font.GothamSemibold
-	nBtn.TextSize = 11
-	nBtn.TextColor3 = Color3.fromRGB(230, 238, 250)
-	nBtn.Text = spec.label
-	nBtn.Parent = nudgeGrid
-	corner(nBtn, 6)
-
-	nBtn.MouseButton1Click:Connect(function()
-		applyNudge(spec.vec)
-	end)
-end
-
-local rotGrid = Instance.new("Frame")
-rotGrid.Size = UDim2.new(1, 0, 0, 50)
-rotGrid.BackgroundTransparency = 1
-rotGrid.LayoutOrder = 4
-rotGrid.Parent = previewPage
-
-local rotGridLayout = Instance.new("UIGridLayout")
-rotGridLayout.CellSize = UDim2.new(0.49, 0, 0, 23)
-rotGridLayout.CellPadding = UDim2.new(0.02, 0, 0, 4)
-rotGridLayout.SortOrder = Enum.SortOrder.LayoutOrder
-rotGridLayout.Parent = rotGrid
-
-local rotStepRow = Instance.new("Frame")
-rotStepRow.Size = UDim2.new(1, 0, 0, 24)
-rotStepRow.BackgroundTransparency = 1
-rotStepRow.LayoutOrder = 5
-rotStepRow.Parent = previewPage
-
-local rotStepLbl = Instance.new("TextLabel")
-rotStepLbl.Size = UDim2.new(0.52, 0, 1, 0)
-rotStepLbl.BackgroundTransparency = 1
-rotStepLbl.Font = Enum.Font.GothamMedium
-rotStepLbl.TextSize = 11
-rotStepLbl.TextXAlignment = Enum.TextXAlignment.Left
-rotStepLbl.TextColor3 = Color3.fromRGB(175, 188, 210)
-rotStepLbl.Text = "Rotate Step (deg)"
-rotStepLbl.Parent = rotStepRow
-
-local rotStepBox = Instance.new("TextBox")
-rotStepBox.Name = "RotateStepBox"
-rotStepBox.Size = UDim2.new(0.48, 0, 1, 0)
-rotStepBox.Position = UDim2.new(0.52, 0, 0, 0)
-rotStepBox.BackgroundColor3 = Color3.fromRGB(40, 45, 58)
-rotStepBox.Font = Enum.Font.GothamSemibold
-rotStepBox.TextSize = 11
-rotStepBox.TextColor3 = Color3.fromRGB(240, 245, 255)
-rotStepBox.Text = tostring(rotateStepDeg)
-rotStepBox.ClearTextOnFocus = false
-rotStepBox.Parent = rotStepRow
-corner(rotStepBox, 6)
-
-rotStepBox.FocusLost:Connect(function()
-	local parsed = tonumber(rotStepBox.Text)
-	if parsed then
-		rotateStepDeg = parsed
-	else
-		rotStepBox.Text = tostring(rotateStepDeg)
-	end
-end)
-
-local function applyRotate(yawDeg, pitchDeg)
-	local step = tonumber(rotStepBox.Text) or rotateStepDeg
-	rotateStepDeg = step
-	rotStepBox.Text = tostring(step)
-	local deltaRot = CFrame.Angles(math.rad((pitchDeg or 0) * step), math.rad((yawDeg or 0) * step), 0)
-	previewRotation = deltaRot * previewRotation
-	if previewEnabled then
-		refreshPreview(statusLabel, false)
-	else
-		statusLabel.Text = string.format("Rotate Step: %.1f deg", step)
-	end
-end
-
-local rotSpecs = {
-	{ label = "Rot Left", order = 1, yaw = -1, pitch = 0 },
-	{ label = "Rot Right", order = 2, yaw = 1, pitch = 0 },
-	{ label = "Rot Up", order = 3, yaw = 0, pitch = 1 },
-	{ label = "Rot Down", order = 4, yaw = 0, pitch = -1 },
-}
-
-for _, spec in ipairs(rotSpecs) do
-	local rBtn = Instance.new("TextButton")
-	rBtn.Name = "Rot_" .. string.gsub(spec.label, "%s+", "")
-	rBtn.LayoutOrder = spec.order
-	rBtn.BackgroundColor3 = Color3.fromRGB(54, 52, 74)
-	rBtn.Font = Enum.Font.GothamSemibold
-	rBtn.TextSize = 11
-	rBtn.TextColor3 = Color3.fromRGB(230, 238, 250)
-	rBtn.Text = spec.label
-	rBtn.Parent = rotGrid
-	corner(rBtn, 6)
-
-	rBtn.MouseButton1Click:Connect(function()
-		applyRotate(spec.yaw, spec.pitch)
-	end)
-end
-
-local resetTransformBtn = Instance.new("TextButton")
-resetTransformBtn.Name = "ResetTransformButton"
-resetTransformBtn.Size = UDim2.new(1, 0, 0, 28)
-resetTransformBtn.BackgroundColor3 = Color3.fromRGB(48, 62, 90)
-resetTransformBtn.Font = Enum.Font.GothamBold
-resetTransformBtn.TextSize = 11
-resetTransformBtn.TextColor3 = Color3.fromRGB(230, 244, 255)
-resetTransformBtn.Text = "Reset Transform (Nudge + Rotation)"
-resetTransformBtn.LayoutOrder = 6
-resetTransformBtn.Parent = previewPage
-corner(resetTransformBtn, 6)
-
-resetTransformBtn.MouseButton1Click:Connect(function()
-	nudgeOffset = Vector3.zero
-	previewRotation = CFrame.identity
-	if previewEnabled then
-		refreshPreview(statusLabel, false)
-	end
-	statusLabel.Text = "Status: Transform reset"
-end)
-
-previewToggleBtn.MouseButton1Click:Connect(function()
-	previewEnabled = not previewEnabled
-	if previewEnabled then
-		previewToggleBtn.Text = "Hide Preview"
-		previewToggleBtn.BackgroundColor3 = Color3.fromRGB(165, 95, 35)
-		refreshPreview(statusLabel, true)
-	else
-		previewToggleBtn.Text = "Toggle Preview (Draggers)"
-		previewToggleBtn.BackgroundColor3 = Color3.fromRGB(55, 105, 175)
-		clearPreview()
-		statusLabel.Text = "Status: Preview hidden"
-	end
-end)
-
--- 3) SAVE TAB
-local function getOtherPlotNames()
-	local otherZones = getAllZones(true)
-	if #otherZones > 0 then
-		local names = {}
-		for _, z in ipairs(otherZones) do
-			table.insert(names, z.Name)
-		end
-		return names
-	end
-	local fallbackZones = getAllZones(false)
-	if #fallbackZones > 0 then
-		local names = {}
-		for _, z in ipairs(fallbackZones) do
-			table.insert(names, z.Name)
-		end
-		return names
-	end
-	return { "No plot zones found" }
-end
-
-local otherPlotList = getOtherPlotNames()
-selectedSourceZoneName = otherPlotList[1]
-
-local sourcePlotDropdown = makeDropdown(savePage, "Target Plot", otherPlotList, selectedSourceZoneName, function(choice)
-	selectedSourceZoneName = choice
-	if choice and choice ~= "No plot zones found" then
-		saveFileNameInput = choice .. ".Build"
-	end
-end, 1)
-
-local saveNameHolder = Instance.new("Frame")
-saveNameHolder.Size = UDim2.new(1, 0, 0, 50)
-saveNameHolder.BackgroundTransparency = 1
-saveNameHolder.LayoutOrder = 2
-saveNameHolder.Parent = savePage
-
-local saveNameLbl = Instance.new("TextLabel")
-saveNameLbl.Size = UDim2.new(1, 0, 0, 16)
-saveNameLbl.BackgroundTransparency = 1
-saveNameLbl.Font = Enum.Font.GothamMedium
-saveNameLbl.TextSize = 11
-saveNameLbl.TextXAlignment = Enum.TextXAlignment.Left
-saveNameLbl.TextColor3 = Color3.fromRGB(165, 175, 195)
-saveNameLbl.Text = "File Name"
-saveNameLbl.Parent = saveNameHolder
-
-local saveNameBox = Instance.new("TextBox")
-saveNameBox.Name = "SaveFileNameBox"
-saveNameBox.Size = UDim2.new(1, 0, 0, 32)
-saveNameBox.Position = UDim2.new(0, 0, 0, 18)
-saveNameBox.BackgroundColor3 = Color3.fromRGB(38, 42, 54)
-saveNameBox.Font = Enum.Font.GothamSemibold
-saveNameBox.TextSize = 11
-saveNameBox.TextColor3 = Color3.fromRGB(235, 240, 250)
-saveNameBox.Text = saveFileNameInput
-saveNameBox.ClearTextOnFocus = false
-saveNameBox.Parent = saveNameHolder
-corner(saveNameBox, 7)
-
-saveNameBox.FocusLost:Connect(function()
-	if saveNameBox.Text ~= "" then
-		saveFileNameInput = saveNameBox.Text
-	else
-		saveNameBox.Text = saveFileNameInput
-	end
-end)
-
-local savePlotBtn = Instance.new("TextButton")
-savePlotBtn.Name = "SavePlotButton"
-savePlotBtn.Size = UDim2.new(1, 0, 0, 34)
-savePlotBtn.BackgroundColor3 = Color3.fromRGB(62, 118, 195)
-savePlotBtn.Font = Enum.Font.GothamBold
-savePlotBtn.TextSize = 12
-savePlotBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
-savePlotBtn.Text = "Save Plot"
-savePlotBtn.LayoutOrder = 3
-savePlotBtn.Parent = savePage
-corner(savePlotBtn, 7)
-
-savePlotBtn.MouseButton1Click:Connect(function()
-	if typeof(writefile) ~= "function" then
-		statusLabel.Text = "Status: writefile unsupported"
-		return
-	end
-	local targetZone = selectedSourceZoneName and workspace:FindFirstChild(selectedSourceZoneName)
-	if not targetZone then
-		statusLabel.Text = "Status: Target plot not found"
-		return
-	end
-
-	local payload, count = exportPlotToV2(targetZone)
-	if not payload or count == 0 then
-		statusLabel.Text = "Status: No blocks found in " .. tostring(targetZone.Name)
-		return
-	end
-
-	local rawName = (saveNameBox.Text ~= "" and saveNameBox.Text) or saveFileNameInput
-	if not string.find(rawName, "%.Build$") then
-		rawName = rawName .. ".Build"
-	end
-	saveFileNameInput = rawName
-	saveNameBox.Text = rawName
-
-	ensureBuildFolder()
-	local encoded = encodeSingleLineV2(payload)
-	local ok = pcall(writefile, buildFolderName .. "/" .. rawName, encoded)
-	if ok then
-		invalidateBuildCache(rawName)
-		fileList = getBuildFiles()
-		selectedFile = rawName
-		fileDropdown.refresh(fileList, selectedFile)
-		syncBlockListFromFile(true)
-		statusLabel.Text = string.format("Saved %d parts to %s", count, rawName)
-	else
-		statusLabel.Text = "Status: Failed writing " .. rawName
-	end
-end)
-
-refreshBtn.MouseButton1Click:Connect(function()
-	invalidateBuildCache(nil)
-	fileList = getBuildFiles()
-	if not table.find(fileList, selectedFile) then
-		selectedFile = fileList[1] or "None"
-	end
-	fileDropdown.refresh(fileList, selectedFile)
-	syncBlockListFromFile(true)
-
-	otherPlotList = getOtherPlotNames()
-	if not table.find(otherPlotList, selectedSourceZoneName) then
-		selectedSourceZoneName = otherPlotList[1]
-	end
-	sourcePlotDropdown.refresh(otherPlotList, selectedSourceZoneName)
-	statusLabel.Text = "Status: Refreshed plots & files"
-end)
-
+-- Build state & runner (defined before UI so the UI wiring can call them)
 local function setButtonState(running)
 	autoBuildRunning = running
-	if running then
-		toggleBtn.Text = "Stop Build"
-		toggleBtn.BackgroundColor3 = Color3.fromRGB(190, 58, 68)
-	else
-		toggleBtn.Text = "Start Build"
-		toggleBtn.BackgroundColor3 = Color3.fromRGB(42, 145, 95)
+	if toggleBtn then
+		if running then
+			toggleBtn.Text = "Stop Build"
+			toggleBtn.BackgroundColor3 = Color3.fromRGB(190, 58, 68)
+		else
+			toggleBtn.Text = "Start Build"
+			toggleBtn.BackgroundColor3 = Color3.fromRGB(42, 145, 95)
+		end
 	end
 end
 
--- 4-Batch Build Execution
 local function runAutoBuild()
 	if selectedFile == "None" then
 		statusLabel.Text = "Status: No file selected"
@@ -3026,17 +2257,792 @@ local function runAutoBuild()
 	setButtonState(false)
 end
 
-toggleBtn.MouseButton1Click:Connect(function()
-	if autoBuildRunning then
-		autoBuildRunning = false
-		toggleBtn.Text = "Stopping..."
-	else
+-- UI (wrapped in a block so its locals don't count against the 200-local chunk limit)
+do
+	local playerGui = player:WaitForChild("PlayerGui")
+	if playerGui:FindFirstChild("AutoBuilderMobileUI") then
+		playerGui.AutoBuilderMobileUI:Destroy()
+	end
+
+	local screenGui = Instance.new("ScreenGui")
+	screenGui.Name = "AutoBuilderMobileUI"
+	screenGui.ResetOnSpawn = false
+	screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	screenGui.Parent = playerGui
+
+	local function corner(parent, radius)
+		local c = Instance.new("UICorner")
+		c.CornerRadius = UDim.new(0, radius)
+		c.Parent = parent
+		return c
+	end
+
+	local EXPANDED_SIZE = UDim2.new(0, 295, 0, 340)
+	local COLLAPSED_SIZE = UDim2.new(0, 295, 0, 44)
+
+	local mainFrame = Instance.new("Frame")
+	mainFrame.Name = "MainFrame"
+	mainFrame.Size = EXPANDED_SIZE
+	mainFrame.Position = UDim2.new(0.5, -147, 0.14, 0)
+	mainFrame.BackgroundColor3 = Color3.fromRGB(24, 26, 32)
+	mainFrame.BorderSizePixel = 0
+	mainFrame.Active = true
+	mainFrame.Parent = screenGui
+	corner(mainFrame, 12)
+
+	local stroke = Instance.new("UIStroke")
+	stroke.Color = Color3.fromRGB(65, 72, 88)
+	stroke.Thickness = 1.5
+	stroke.Parent = mainFrame
+
+	local header = Instance.new("Frame")
+	header.Name = "Header"
+	header.Size = UDim2.new(1, 0, 0, 40)
+	header.BackgroundColor3 = Color3.fromRGB(34, 38, 48)
+	header.BorderSizePixel = 0
+	header.Active = true
+	header.Parent = mainFrame
+	corner(header, 12)
+
+	local titleLabel = Instance.new("TextLabel")
+	titleLabel.Size = UDim2.new(1, -86, 1, 0)
+	titleLabel.Position = UDim2.new(0, 12, 0, 0)
+	titleLabel.BackgroundTransparency = 1
+	titleLabel.Font = Enum.Font.GothamBold
+	titleLabel.TextSize = 15
+	titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+	titleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
+	titleLabel.Text = "Auto Builder"
+	titleLabel.Parent = header
+
+	local refreshBtn = Instance.new("TextButton")
+	refreshBtn.Size = UDim2.new(0, 32, 0, 28)
+	refreshBtn.Position = UDim2.new(1, -72, 0.5, -14)
+	refreshBtn.BackgroundColor3 = Color3.fromRGB(50, 56, 70)
+	refreshBtn.Font = Enum.Font.GothamBold
+	refreshBtn.TextSize = 14
+	refreshBtn.TextColor3 = Color3.fromRGB(220, 228, 240)
+	refreshBtn.Text = "↻"
+	refreshBtn.Parent = header
+	corner(refreshBtn, 7)
+
+	local collapseBtn = Instance.new("TextButton")
+	collapseBtn.Size = UDim2.new(0, 32, 0, 28)
+	collapseBtn.Position = UDim2.new(1, -36, 0.5, -14)
+	collapseBtn.BackgroundColor3 = Color3.fromRGB(50, 56, 70)
+	collapseBtn.Font = Enum.Font.GothamBold
+	collapseBtn.TextSize = 15
+	collapseBtn.TextColor3 = Color3.fromRGB(220, 228, 240)
+	collapseBtn.Text = "–"
+	collapseBtn.Parent = header
+	corner(collapseBtn, 7)
+
+	do
+		local dragging = false
+		local dragStart, startPos
+		local function isPointer(input)
+			return input.UserInputType == Enum.UserInputType.Touch
+				or input.UserInputType == Enum.UserInputType.MouseButton1
+		end
+
+		header.InputBegan:Connect(function(input)
+			if isPointer(input) then
+				dragging = true
+				dragStart = input.Position
+				startPos = mainFrame.Position
+			end
+		end)
+
+		UserInputService.InputChanged:Connect(function(input)
+			if dragging and (input.UserInputType == Enum.UserInputType.Touch
+				or input.UserInputType == Enum.UserInputType.MouseMovement) then
+				local delta = input.Position - dragStart
+				mainFrame.Position = UDim2.new(
+					startPos.X.Scale, startPos.X.Offset + delta.X,
+					startPos.Y.Scale, startPos.Y.Offset + delta.Y
+				)
+			end
+		end)
+
+		UserInputService.InputEnded:Connect(function(input)
+			if isPointer(input) then
+				dragging = false
+			end
+		end)
+	end
+
+	local tabBar = Instance.new("Frame")
+	tabBar.Name = "TabBar"
+	tabBar.Size = UDim2.new(1, -16, 0, 30)
+	tabBar.Position = UDim2.new(0, 8, 0, 44)
+	tabBar.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
+	tabBar.BorderSizePixel = 0
+	tabBar.Parent = mainFrame
+	corner(tabBar, 8)
+
+	local tabLayout = Instance.new("UIListLayout")
+	tabLayout.FillDirection = Enum.FillDirection.Horizontal
+	tabLayout.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	tabLayout.Padding = UDim.new(0, 4)
+	tabLayout.Parent = tabBar
+
+	local contentScroll = Instance.new("ScrollingFrame")
+	contentScroll.Name = "ContentScroll"
+	contentScroll.Size = UDim2.new(1, -16, 1, -110)
+	contentScroll.Position = UDim2.new(0, 8, 0, 78)
+	contentScroll.BackgroundTransparency = 1
+	contentScroll.BorderSizePixel = 0
+	contentScroll.ScrollBarThickness = 4
+	contentScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+	contentScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+	contentScroll.Parent = mainFrame
+
+	statusLabel = Instance.new("TextLabel")
+	statusLabel.Size = UDim2.new(1, -16, 0, 24)
+	statusLabel.Position = UDim2.new(0, 8, 1, -28)
+	statusLabel.BackgroundColor3 = Color3.fromRGB(30, 33, 42)
+	statusLabel.Font = Enum.Font.Gotham
+	statusLabel.TextSize = 11
+	statusLabel.TextTruncate = Enum.TextTruncate.AtEnd
+	statusLabel.TextColor3 = Color3.fromRGB(175, 188, 210)
+	statusLabel.Text = "Status: Idle"
+	statusLabel.Parent = mainFrame
+	corner(statusLabel, 7)
+
+	local collapsed = false
+	collapseBtn.MouseButton1Click:Connect(function()
+		collapsed = not collapsed
+		tabBar.Visible = not collapsed
+		contentScroll.Visible = not collapsed
+		statusLabel.Visible = not collapsed
+		collapseBtn.Text = collapsed and "+" or "–"
+		mainFrame.Size = collapsed and COLLAPSED_SIZE or EXPANDED_SIZE
+	end)
+
+	local buildPage = Instance.new("Frame")
+	buildPage.Name = "BuildPage"
+	buildPage.Size = UDim2.new(1, -6, 0, 0)
+	buildPage.BackgroundTransparency = 1
+	buildPage.Visible = true
+	buildPage.Parent = contentScroll
+
+	local buildLayout = Instance.new("UIListLayout")
+	buildLayout.Padding = UDim.new(0, 7)
+	buildLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	buildLayout.Parent = buildPage
+
+	local previewPage = Instance.new("Frame")
+	previewPage.Name = "PreviewPage"
+	previewPage.Size = UDim2.new(1, -6, 0, 0)
+	previewPage.BackgroundTransparency = 1
+	previewPage.Visible = false
+	previewPage.Parent = contentScroll
+
+	local previewLayout = Instance.new("UIListLayout")
+	previewLayout.Padding = UDim.new(0, 6)
+	previewLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	previewLayout.Parent = previewPage
+
+	local savePage = Instance.new("Frame")
+	savePage.Name = "SavePage"
+	savePage.Size = UDim2.new(1, -6, 0, 0)
+	savePage.BackgroundTransparency = 1
+	savePage.Visible = false
+	savePage.Parent = contentScroll
+
+	local saveLayout = Instance.new("UIListLayout")
+	saveLayout.Padding = UDim.new(0, 7)
+	saveLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	saveLayout.Parent = savePage
+
+	local pages = {
+		Build = buildPage,
+		Preview = previewPage,
+		Save = savePage,
+	}
+
+	local tabLayouts = {
+		Build = buildLayout,
+		Preview = previewLayout,
+		Save = saveLayout,
+	}
+
+	local tabButtons = {}
+
+	local function selectTab(tabName)
+		for name, page in pairs(pages) do
+			page.Visible = (name == tabName)
+		end
+		for name, btn in pairs(tabButtons) do
+			local active = (name == tabName)
+			btn.BackgroundColor3 = active and Color3.fromRGB(62, 108, 185) or Color3.fromRGB(40, 45, 58)
+			btn.TextColor3 = active and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(190, 200, 220)
+		end
+		local activePage = pages[tabName]
+		local activeLayout = tabLayouts[tabName]
+		if activePage and activeLayout then
+			local h = activeLayout.AbsoluteContentSize.Y + 8
+			activePage.Size = UDim2.new(1, -6, 0, h)
+			contentScroll.CanvasSize = UDim2.new(0, 0, 0, h + 6)
+		end
+	end
+
+	for idx, name in ipairs({ "Build", "Preview", "Save" }) do
+		local tBtn = Instance.new("TextButton")
+		tBtn.Name = "Tab_" .. name
+		tBtn.Size = UDim2.new(0.315, 0, 0, 24)
+		tBtn.Position = UDim2.new(0, 0, 0.5, -12)
+		tBtn.LayoutOrder = idx
+		tBtn.BackgroundColor3 = Color3.fromRGB(40, 45, 58)
+		tBtn.Font = Enum.Font.GothamBold
+		tBtn.TextSize = 11
+		tBtn.TextColor3 = Color3.fromRGB(190, 200, 220)
+		tBtn.Text = name
+		tBtn.Parent = tabBar
+		corner(tBtn, 6)
+		tabButtons[name] = tBtn
+
+		tBtn.MouseButton1Click:Connect(function()
+			selectTab(name)
+		end)
+	end
+
+	local function makeDropdown(parent, labelText, options, initialValue, onSelect, order)
+		local holder = Instance.new("Frame")
+		holder.Size = UDim2.new(1, 0, 0, 52)
+		holder.BackgroundTransparency = 1
+		holder.LayoutOrder = order
+		holder.ZIndex = 10 - order
+		holder.Parent = parent
+
+		local lbl = Instance.new("TextLabel")
+		lbl.Size = UDim2.new(1, 0, 0, 16)
+		lbl.BackgroundTransparency = 1
+		lbl.Font = Enum.Font.GothamMedium
+		lbl.TextSize = 11
+		lbl.TextXAlignment = Enum.TextXAlignment.Left
+		lbl.TextColor3 = Color3.fromRGB(165, 175, 195)
+		lbl.Text = labelText
+		lbl.Parent = holder
+
+		local btn = Instance.new("TextButton")
+		btn.Size = UDim2.new(1, 0, 0, 34)
+		btn.Position = UDim2.new(0, 0, 0, 18)
+		btn.BackgroundColor3 = Color3.fromRGB(38, 42, 54)
+		btn.Font = Enum.Font.GothamSemibold
+		btn.TextSize = 12
+		btn.TextColor3 = Color3.fromRGB(235, 240, 250)
+		btn.TextTruncate = Enum.TextTruncate.AtEnd
+		btn.Text = tostring(initialValue) .. "  ▾"
+		btn.Parent = holder
+		corner(btn, 7)
+
+		local menu = Instance.new("ScrollingFrame")
+		menu.Size = UDim2.new(1, 0, 0, 110)
+		menu.Position = UDim2.new(0, 0, 0, 54)
+		menu.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
+		menu.BorderSizePixel = 0
+		menu.ScrollBarThickness = 4
+		menu.Visible = false
+		menu.ZIndex = 30
+		menu.Parent = holder
+		corner(menu, 7)
+
+		local menuLayout = Instance.new("UIListLayout")
+		menuLayout.SortOrder = Enum.SortOrder.LayoutOrder
+		menuLayout.Parent = menu
+
+		local function rebuildOptions(newOpts, newSelected)
+			for _, child in ipairs(menu:GetChildren()) do
+				if child:IsA("TextButton") then
+					child:Destroy()
+				end
+			end
+			for idx, opt in ipairs(newOpts) do
+				local itemBtn = Instance.new("TextButton")
+				itemBtn.Size = UDim2.new(1, 0, 0, 30)
+				itemBtn.BackgroundColor3 = Color3.fromRGB(28, 32, 42)
+				itemBtn.BackgroundTransparency = 0.15
+				itemBtn.Font = Enum.Font.Gotham
+				itemBtn.TextSize = 11
+				itemBtn.TextColor3 = Color3.fromRGB(225, 232, 245)
+				itemBtn.TextTruncate = Enum.TextTruncate.AtEnd
+				itemBtn.Text = tostring(opt)
+				itemBtn.LayoutOrder = idx
+				itemBtn.ZIndex = 31
+				itemBtn.Parent = menu
+
+				itemBtn.MouseButton1Click:Connect(function()
+					btn.Text = tostring(opt) .. "  ▾"
+					menu.Visible = false
+					if onSelect then
+						onSelect(opt)
+					end
+				end)
+			end
+			menu.CanvasSize = UDim2.new(0, 0, 0, #newOpts * 30)
+			if newSelected ~= nil then
+				btn.Text = tostring(newSelected) .. "  ▾"
+			end
+		end
+
+		rebuildOptions(options, initialValue)
+		btn.MouseButton1Click:Connect(function()
+			menu.Visible = not menu.Visible
+		end)
+
+		return {
+			setValue = function(val)
+				btn.Text = tostring(val) .. "  ▾"
+			end,
+			refresh = rebuildOptions,
+		}
+	end
+
+	-- 1) BUILD TAB
+	fileList = getBuildFiles()
+	selectedFile = fileList[1] or "None"
+	local initialBlockOpts = getFileBlockList(selectedFile)
+	selectedBlockEntry = initialBlockOpts[1] or "No blocks in file"
+
+	blockListDropdown = makeDropdown(buildPage, "Required Blocks", initialBlockOpts, selectedBlockEntry, function(choice)
+		selectedBlockEntry = choice
+	end, 2)
+
+	local function syncBlockListFromFile(forceRebuildPreview)
+		local opts = getFileBlockList(selectedFile)
+		selectedBlockEntry = opts[1] or "No blocks in file"
+		blockListDropdown.refresh(opts, selectedBlockEntry)
+		refreshPreview(statusLabel, forceRebuildPreview == true)
+	end
+
+	fileDropdown = makeDropdown(buildPage, "Build File", fileList, selectedFile, function(choice)
+		selectedFile = choice
+		syncBlockListFromFile(true)
+	end, 1)
+
+	local scaleDupeBtn = Instance.new("TextButton")
+	scaleDupeBtn.Name = "ScaleDupeToggle"
+	scaleDupeBtn.Size = UDim2.new(1, 0, 0, 30)
+	scaleDupeBtn.BackgroundColor3 = Color3.fromRGB(58, 92, 148)
+	scaleDupeBtn.Font = Enum.Font.GothamBold
+	scaleDupeBtn.TextSize = 11
+	scaleDupeBtn.TextColor3 = Color3.fromRGB(235, 244, 255)
+	scaleDupeBtn.Text = "Span-Stretch Dupe: ON"
+	scaleDupeBtn.LayoutOrder = 3
+	scaleDupeBtn.Parent = buildPage
+	corner(scaleDupeBtn, 7)
+
+	scaleDupeBtn.MouseButton1Click:Connect(function()
+		scaleDupeEnabled = not scaleDupeEnabled
+		scaleDupeBtn.Text = scaleDupeEnabled and "Span-Stretch Dupe: ON" or "Span-Stretch Dupe: OFF"
+		scaleDupeBtn.BackgroundColor3 = scaleDupeEnabled and Color3.fromRGB(58, 92, 148) or Color3.fromRGB(48, 52, 62)
+	end)
+
+	local infBlocksBtn = Instance.new("TextButton")
+	infBlocksBtn.Name = "InfiniteBlocksToggle"
+	infBlocksBtn.Size = UDim2.new(1, 0, 0, 30)
+	infBlocksBtn.BackgroundColor3 = Color3.fromRGB(48, 52, 62)
+	infBlocksBtn.Font = Enum.Font.GothamBold
+	infBlocksBtn.TextSize = 11
+	infBlocksBtn.TextColor3 = Color3.fromRGB(235, 244, 255)
+	infBlocksBtn.Text = "Infinite Blocks: OFF"
+	infBlocksBtn.LayoutOrder = 4
+	infBlocksBtn.Parent = buildPage
+	corner(infBlocksBtn, 7)
+
+	infBlocksBtn.MouseButton1Click:Connect(function()
+		infiniteBlocksEnabled = not infiniteBlocksEnabled
+		infBlocksBtn.Text = infiniteBlocksEnabled and "Infinite Blocks: ON" or "Infinite Blocks: OFF"
+		infBlocksBtn.BackgroundColor3 = infiniteBlocksEnabled and Color3.fromRGB(115, 72, 175) or Color3.fromRGB(48, 52, 62)
+	end)
+
+	toggleBtn = Instance.new("TextButton")
+	toggleBtn.Name = "StartStopAutoBuild"
+	toggleBtn.Size = UDim2.new(1, 0, 0, 38)
+	toggleBtn.BackgroundColor3 = Color3.fromRGB(42, 145, 95)
+	toggleBtn.Font = Enum.Font.GothamBold
+	toggleBtn.TextSize = 13
+	toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	toggleBtn.Text = "Start Build"
+	toggleBtn.LayoutOrder = 5
+	toggleBtn.Parent = buildPage
+	corner(toggleBtn, 8)
+
+	-- 2) PREVIEW TAB
+	local previewToggleBtn = Instance.new("TextButton")
+	previewToggleBtn.Name = "PreviewButton"
+	previewToggleBtn.Size = UDim2.new(1, 0, 0, 30)
+	previewToggleBtn.BackgroundColor3 = Color3.fromRGB(55, 105, 175)
+	previewToggleBtn.Font = Enum.Font.GothamBold
+	previewToggleBtn.TextSize = 12
+	previewToggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	previewToggleBtn.Text = "Toggle Preview (Draggers)"
+	previewToggleBtn.LayoutOrder = 1
+	previewToggleBtn.Parent = previewPage
+	corner(previewToggleBtn, 7)
+
+	local nudgeGrid = Instance.new("Frame")
+	nudgeGrid.Size = UDim2.new(1, 0, 0, 50)
+	nudgeGrid.BackgroundTransparency = 1
+	nudgeGrid.LayoutOrder = 2
+	nudgeGrid.Parent = previewPage
+
+	local gridLayout = Instance.new("UIGridLayout")
+	gridLayout.CellSize = UDim2.new(0.32, 0, 0, 23)
+	gridLayout.CellPadding = UDim2.new(0.02, 0, 0, 4)
+	gridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	gridLayout.Parent = nudgeGrid
+
+	local nudgeAmountRow = Instance.new("Frame")
+	nudgeAmountRow.Size = UDim2.new(1, 0, 0, 24)
+	nudgeAmountRow.BackgroundTransparency = 1
+	nudgeAmountRow.LayoutOrder = 3
+	nudgeAmountRow.Parent = previewPage
+
+	local nudgeLbl = Instance.new("TextLabel")
+	nudgeLbl.Size = UDim2.new(0.52, 0, 1, 0)
+	nudgeLbl.BackgroundTransparency = 1
+	nudgeLbl.Font = Enum.Font.GothamMedium
+	nudgeLbl.TextSize = 11
+	nudgeLbl.TextXAlignment = Enum.TextXAlignment.Left
+	nudgeLbl.TextColor3 = Color3.fromRGB(175, 188, 210)
+	nudgeLbl.Text = "Nudge Step"
+	nudgeLbl.Parent = nudgeAmountRow
+
+	local nudgeBox = Instance.new("TextBox")
+	nudgeBox.Name = "NudgeAmountBox"
+	nudgeBox.Size = UDim2.new(0.48, 0, 1, 0)
+	nudgeBox.Position = UDim2.new(0.52, 0, 0, 0)
+	nudgeBox.BackgroundColor3 = Color3.fromRGB(40, 45, 58)
+	nudgeBox.Font = Enum.Font.GothamSemibold
+	nudgeBox.TextSize = 11
+	nudgeBox.TextColor3 = Color3.fromRGB(240, 245, 255)
+	nudgeBox.Text = tostring(nudgeAmount)
+	nudgeBox.ClearTextOnFocus = false
+	nudgeBox.Parent = nudgeAmountRow
+	corner(nudgeBox, 6)
+
+	nudgeBox.FocusLost:Connect(function()
+		local parsed = tonumber(nudgeBox.Text)
+		if parsed then
+			nudgeAmount = parsed
+		else
+			nudgeBox.Text = tostring(nudgeAmount)
+		end
+	end)
+
+	local function applyNudge(deltaVec)
+		local step = tonumber(nudgeBox.Text) or nudgeAmount
+		nudgeAmount = step
+		nudgeBox.Text = tostring(step)
+		nudgeOffset += deltaVec * step
+		if previewEnabled then
+			refreshPreview(statusLabel, false)
+		else
+			statusLabel.Text = string.format(
+				"Nudge: %.1f, %.1f, %.1f",
+				nudgeOffset.X, nudgeOffset.Y, nudgeOffset.Z
+			)
+		end
+	end
+
+	local nudgeSpecs = {
+		{ label = "Up", order = 1, vec = Vector3.new(0, 1, 0) },
+		{ label = "Down", order = 2, vec = Vector3.new(0, -1, 0) },
+		{ label = "Left", order = 3, vec = Vector3.new(-1, 0, 0) },
+		{ label = "Right", order = 4, vec = Vector3.new(1, 0, 0) },
+		{ label = "Back", order = 5, vec = Vector3.new(0, 0, 1) },
+		{ label = "Forward", order = 6, vec = Vector3.new(0, 0, -1) },
+	}
+
+	for _, spec in ipairs(nudgeSpecs) do
+		local nBtn = Instance.new("TextButton")
+		nBtn.Name = "Nudge_" .. spec.label
+		nBtn.LayoutOrder = spec.order
+		nBtn.BackgroundColor3 = Color3.fromRGB(48, 54, 68)
+		nBtn.Font = Enum.Font.GothamSemibold
+		nBtn.TextSize = 11
+		nBtn.TextColor3 = Color3.fromRGB(230, 238, 250)
+		nBtn.Text = spec.label
+		nBtn.Parent = nudgeGrid
+		corner(nBtn, 6)
+
+		nBtn.MouseButton1Click:Connect(function()
+			applyNudge(spec.vec)
+		end)
+	end
+
+	local rotGrid = Instance.new("Frame")
+	rotGrid.Size = UDim2.new(1, 0, 0, 50)
+	rotGrid.BackgroundTransparency = 1
+	rotGrid.LayoutOrder = 4
+	rotGrid.Parent = previewPage
+
+	local rotGridLayout = Instance.new("UIGridLayout")
+	rotGridLayout.CellSize = UDim2.new(0.49, 0, 0, 23)
+	rotGridLayout.CellPadding = UDim2.new(0.02, 0, 0, 4)
+	rotGridLayout.SortOrder = Enum.SortOrder.LayoutOrder
+	rotGridLayout.Parent = rotGrid
+
+	local rotStepRow = Instance.new("Frame")
+	rotStepRow.Size = UDim2.new(1, 0, 0, 24)
+	rotStepRow.BackgroundTransparency = 1
+	rotStepRow.LayoutOrder = 5
+	rotStepRow.Parent = previewPage
+
+	local rotStepLbl = Instance.new("TextLabel")
+	rotStepLbl.Size = UDim2.new(0.52, 0, 1, 0)
+	rotStepLbl.BackgroundTransparency = 1
+	rotStepLbl.Font = Enum.Font.GothamMedium
+	rotStepLbl.TextSize = 11
+	rotStepLbl.TextXAlignment = Enum.TextXAlignment.Left
+	rotStepLbl.TextColor3 = Color3.fromRGB(175, 188, 210)
+	rotStepLbl.Text = "Rotate Step (deg)"
+	rotStepLbl.Parent = rotStepRow
+
+	local rotStepBox = Instance.new("TextBox")
+	rotStepBox.Name = "RotateStepBox"
+	rotStepBox.Size = UDim2.new(0.48, 0, 1, 0)
+	rotStepBox.Position = UDim2.new(0.52, 0, 0, 0)
+	rotStepBox.BackgroundColor3 = Color3.fromRGB(40, 45, 58)
+	rotStepBox.Font = Enum.Font.GothamSemibold
+	rotStepBox.TextSize = 11
+	rotStepBox.TextColor3 = Color3.fromRGB(240, 245, 255)
+	rotStepBox.Text = tostring(rotateStepDeg)
+	rotStepBox.ClearTextOnFocus = false
+	rotStepBox.Parent = rotStepRow
+	corner(rotStepBox, 6)
+
+	rotStepBox.FocusLost:Connect(function()
+		local parsed = tonumber(rotStepBox.Text)
+		if parsed then
+			rotateStepDeg = parsed
+		else
+			rotStepBox.Text = tostring(rotateStepDeg)
+		end
+	end)
+
+	local function applyRotate(yawDeg, pitchDeg)
+		local step = tonumber(rotStepBox.Text) or rotateStepDeg
+		rotateStepDeg = step
+		rotStepBox.Text = tostring(step)
+		local deltaRot = CFrame.Angles(math.rad((pitchDeg or 0) * step), math.rad((yawDeg or 0) * step), 0)
+		previewRotation = deltaRot * previewRotation
+		if previewEnabled then
+			refreshPreview(statusLabel, false)
+		else
+			statusLabel.Text = string.format("Rotate Step: %.1f deg", step)
+		end
+	end
+
+	local rotSpecs = {
+		{ label = "Rot Left", order = 1, yaw = -1, pitch = 0 },
+		{ label = "Rot Right", order = 2, yaw = 1, pitch = 0 },
+		{ label = "Rot Up", order = 3, yaw = 0, pitch = 1 },
+		{ label = "Rot Down", order = 4, yaw = 0, pitch = -1 },
+	}
+
+	for _, spec in ipairs(rotSpecs) do
+		local rBtn = Instance.new("TextButton")
+		rBtn.Name = "Rot_" .. string.gsub(spec.label, "%s+", "")
+		rBtn.LayoutOrder = spec.order
+		rBtn.BackgroundColor3 = Color3.fromRGB(54, 52, 74)
+		rBtn.Font = Enum.Font.GothamSemibold
+		rBtn.TextSize = 11
+		rBtn.TextColor3 = Color3.fromRGB(230, 238, 250)
+		rBtn.Text = spec.label
+		rBtn.Parent = rotGrid
+		corner(rBtn, 6)
+
+		rBtn.MouseButton1Click:Connect(function()
+			applyRotate(spec.yaw, spec.pitch)
+		end)
+	end
+
+	local resetTransformBtn = Instance.new("TextButton")
+	resetTransformBtn.Name = "ResetTransformButton"
+	resetTransformBtn.Size = UDim2.new(1, 0, 0, 28)
+	resetTransformBtn.BackgroundColor3 = Color3.fromRGB(48, 62, 90)
+	resetTransformBtn.Font = Enum.Font.GothamBold
+	resetTransformBtn.TextSize = 11
+	resetTransformBtn.TextColor3 = Color3.fromRGB(230, 244, 255)
+	resetTransformBtn.Text = "Reset Transform (Nudge + Rotation)"
+	resetTransformBtn.LayoutOrder = 6
+	resetTransformBtn.Parent = previewPage
+	corner(resetTransformBtn, 6)
+
+	resetTransformBtn.MouseButton1Click:Connect(function()
+		nudgeOffset = Vector3.zero
+		previewRotation = CFrame.identity
 		if previewEnabled then
 			refreshPreview(statusLabel, false)
 		end
-		setButtonState(true)
-		task.spawn(runAutoBuild)
-	end
-end)
+		statusLabel.Text = "Status: Transform reset"
+	end)
 
-selectTab("Build")
+	previewToggleBtn.MouseButton1Click:Connect(function()
+		previewEnabled = not previewEnabled
+		if previewEnabled then
+			previewToggleBtn.Text = "Hide Preview"
+			previewToggleBtn.BackgroundColor3 = Color3.fromRGB(165, 95, 35)
+			refreshPreview(statusLabel, true)
+		else
+			previewToggleBtn.Text = "Toggle Preview (Draggers)"
+			previewToggleBtn.BackgroundColor3 = Color3.fromRGB(55, 105, 175)
+			clearPreview()
+			statusLabel.Text = "Status: Preview hidden"
+		end
+	end)
+
+	-- 3) SAVE TAB
+	local function getOtherPlotNames()
+		local otherZones = getAllZones(true)
+		if #otherZones > 0 then
+			local names = {}
+			for _, z in ipairs(otherZones) do
+				table.insert(names, z.Name)
+			end
+			return names
+		end
+		local fallbackZones = getAllZones(false)
+		if #fallbackZones > 0 then
+			local names = {}
+			for _, z in ipairs(fallbackZones) do
+				table.insert(names, z.Name)
+			end
+			return names
+		end
+		return { "No plot zones found" }
+	end
+
+	local otherPlotList = getOtherPlotNames()
+	selectedSourceZoneName = otherPlotList[1]
+
+	local sourcePlotDropdown = makeDropdown(savePage, "Target Plot", otherPlotList, selectedSourceZoneName, function(choice)
+		selectedSourceZoneName = choice
+		if choice and choice ~= "No plot zones found" then
+			saveFileNameInput = choice .. ".Build"
+		end
+	end, 1)
+
+	local saveNameHolder = Instance.new("Frame")
+	saveNameHolder.Size = UDim2.new(1, 0, 0, 50)
+	saveNameHolder.BackgroundTransparency = 1
+	saveNameHolder.LayoutOrder = 2
+	saveNameHolder.Parent = savePage
+
+	local saveNameLbl = Instance.new("TextLabel")
+	saveNameLbl.Size = UDim2.new(1, 0, 0, 16)
+	saveNameLbl.BackgroundTransparency = 1
+	saveNameLbl.Font = Enum.Font.GothamMedium
+	saveNameLbl.TextSize = 11
+	saveNameLbl.TextXAlignment = Enum.TextXAlignment.Left
+	saveNameLbl.TextColor3 = Color3.fromRGB(165, 175, 195)
+	saveNameLbl.Text = "File Name"
+	saveNameLbl.Parent = saveNameHolder
+
+	local saveNameBox = Instance.new("TextBox")
+	saveNameBox.Name = "SaveFileNameBox"
+	saveNameBox.Size = UDim2.new(1, 0, 0, 32)
+	saveNameBox.Position = UDim2.new(0, 0, 0, 18)
+	saveNameBox.BackgroundColor3 = Color3.fromRGB(38, 42, 54)
+	saveNameBox.Font = Enum.Font.GothamSemibold
+	saveNameBox.TextSize = 11
+	saveNameBox.TextColor3 = Color3.fromRGB(235, 240, 250)
+	saveNameBox.Text = saveFileNameInput
+	saveNameBox.ClearTextOnFocus = false
+	saveNameBox.Parent = saveNameHolder
+	corner(saveNameBox, 7)
+
+	saveNameBox.FocusLost:Connect(function()
+		if saveNameBox.Text ~= "" then
+			saveFileNameInput = saveNameBox.Text
+		else
+			saveNameBox.Text = saveFileNameInput
+		end
+	end)
+
+	local savePlotBtn = Instance.new("TextButton")
+	savePlotBtn.Name = "SavePlotButton"
+	savePlotBtn.Size = UDim2.new(1, 0, 0, 34)
+	savePlotBtn.BackgroundColor3 = Color3.fromRGB(62, 118, 195)
+	savePlotBtn.Font = Enum.Font.GothamBold
+	savePlotBtn.TextSize = 12
+	savePlotBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+	savePlotBtn.Text = "Save Plot"
+	savePlotBtn.LayoutOrder = 3
+	savePlotBtn.Parent = savePage
+	corner(savePlotBtn, 7)
+
+	savePlotBtn.MouseButton1Click:Connect(function()
+		if typeof(writefile) ~= "function" then
+			statusLabel.Text = "Status: writefile unsupported"
+			return
+		end
+		local targetZone = selectedSourceZoneName and workspace:FindFirstChild(selectedSourceZoneName)
+		if not targetZone then
+			statusLabel.Text = "Status: Target plot not found"
+			return
+		end
+
+		local payload, count = exportPlotToV2(targetZone)
+		if not payload or count == 0 then
+			statusLabel.Text = "Status: No blocks found in " .. tostring(targetZone.Name)
+			return
+		end
+
+		local rawName = (saveNameBox.Text ~= "" and saveNameBox.Text) or saveFileNameInput
+		if not string.find(rawName, "%.Build$") then
+			rawName = rawName .. ".Build"
+		end
+		saveFileNameInput = rawName
+		saveNameBox.Text = rawName
+
+		ensureBuildFolder()
+		local encoded = encodeSingleLineV2(payload)
+		local ok = pcall(writefile, buildFolderName .. "/" .. rawName, encoded)
+		if ok then
+			invalidateBuildCache(rawName)
+			fileList = getBuildFiles()
+			selectedFile = rawName
+			fileDropdown.refresh(fileList, selectedFile)
+			syncBlockListFromFile(true)
+			statusLabel.Text = string.format("Saved %d parts to %s", count, rawName)
+		else
+			statusLabel.Text = "Status: Failed writing " .. rawName
+		end
+	end)
+
+	refreshBtn.MouseButton1Click:Connect(function()
+		invalidateBuildCache(nil)
+		fileList = getBuildFiles()
+		if not table.find(fileList, selectedFile) then
+			selectedFile = fileList[1] or "None"
+		end
+		fileDropdown.refresh(fileList, selectedFile)
+		syncBlockListFromFile(true)
+
+		otherPlotList = getOtherPlotNames()
+		if not table.find(otherPlotList, selectedSourceZoneName) then
+			selectedSourceZoneName = otherPlotList[1]
+		end
+		sourcePlotDropdown.refresh(otherPlotList, selectedSourceZoneName)
+		statusLabel.Text = "Status: Refreshed plots & files"
+	end)
+
+	toggleBtn.MouseButton1Click:Connect(function()
+		if autoBuildRunning then
+			autoBuildRunning = false
+			toggleBtn.Text = "Stopping..."
+		else
+			if previewEnabled then
+				refreshPreview(statusLabel, false)
+			end
+			setButtonState(true)
+			task.spawn(runAutoBuild)
+		end
+	end)
+
+	selectTab("Build")
+end
