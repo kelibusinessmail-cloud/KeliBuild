@@ -1,4 +1,4 @@
--- Auto Builder (Universal Format + Span-Stretch Completion + Low-Lag Preview + 4-Batch Build)
+-- Auto Builder (Universal Format + Span-Stretch Completion + Low-Lag Preview + 4-Batch Build + Infinite Blocks)
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -22,6 +22,7 @@ local SPAN_TOLERANCE = 0.15
 -- State
 local autoBuildRunning = false
 local scaleDupeEnabled = true
+local infiniteBlocksEnabled = false
 local previewEnabled = false
 local nudgeAmount = 2
 local rotateStepDeg = 15
@@ -49,6 +50,7 @@ local FUNCTION_BLOCK_KEYWORDS = {
 	"hinge", "spring", "suspension", "seat", "chair", "helm", "pilot",
 	"button", "switch", "lever", "sensor", "cannon", "laser", "turret",
 	"harpoon", "magnet", "balloon", "rotor", "propeller", "wing", "rudder",
+	"piston", "portal",
 }
 
 local function isFunctionBlockName(blockName)
@@ -183,7 +185,7 @@ end
 local function getBlockCount(name)
 	if type(name) ~= "string" or name == "" then return 0 end
 	local item = blockData:FindFirstChild(name)
-	return item and item.Value or 0
+	return item and tonumber(item.Value) or 0
 end
 
 local function getZonePart(zone)
@@ -206,6 +208,316 @@ local function getPlayerZone()
 		end
 	end
 	return nil
+end
+
+local function getPlayerBlocksFolder()
+	local blocksRoot = workspace:FindFirstChild("Blocks")
+	return blocksRoot and blocksRoot:FindFirstChild(player.Name)
+end
+
+local function forceAnchorBlocks(blocksList, propRF)
+	if not blocksList or #blocksList == 0 then return end
+	if not propRF then
+		local propTool = findToolAnywhere("PropertiesTool")
+		propRF = propTool and propTool:FindFirstChild("SetPropertieRF")
+	end
+	if not propRF then return end
+
+	local batchSize = 40
+	for i = 1, #blocksList, batchSize do
+		local batch = {}
+		for j = i, math.min(i + batchSize - 1, #blocksList) do
+			batch[#batch + 1] = blocksList[j]
+		end
+		pcall(function()
+			propRF:InvokeServer("Anchored", batch, "true")
+		end)
+		task.wait(0.02)
+	end
+end
+
+-- =======================================================================
+-- INFINITE SCALABLE & NON-SCALABLE BLOCKS (WIRED)
+-- =======================================================================
+local function DupeScalableBlocks(blockName, amountNeeded, progressCallback)
+	local placeTool = equipTool("BuildingTool")
+	local scaleTool = equipTool("ScalingTool")
+	local placeRF = placeTool and placeTool:FindFirstChild("RF")
+	local scaleRF = scaleTool and scaleTool:FindFirstChild("RF")
+	local myZone = getZonePart(getPlayerZone())
+	local folder = getPlayerBlocksFolder()
+
+	if not (placeRF and scaleRF and myZone and folder) then
+		warn("[InfiniteBlocks] Required tools, plot zone, or Blocks folder missing!")
+		return false
+	end
+
+	local dupeSize = Vector3.new(251.79899597168, 1.1754999560161e-38, 298.99996948242)
+	if math.abs(myZone.CFrame.LookVector.X) > 0.5 then
+		dupeSize = Vector3.new(298.99996948242, 1.1754999560161e-38, 251.79899597168)
+	end
+	local dupeCFrame = CFrame.new(myZone.Position.X, -3.0000000054978e38, myZone.Position.Z, 1, 0, 0, 0, 1, 0, 0, 0, 1)
+
+	local beforeMap = {}
+	for _, b in ipairs(folder:GetChildren()) do
+		beforeMap[b] = true
+	end
+
+	pcall(function()
+		placeRF:InvokeServer(blockName, math.max(1, getBlockCount(blockName)), myZone, CFrame.new(0, 2, 0), true, true)
+	end)
+
+	local dupBlock = nil
+	local t0 = os.clock()
+	while (os.clock() - t0) < 4 do
+		for _, b in ipairs(folder:GetChildren()) do
+			if b.Name == blockName and not beforeMap[b] and b:FindFirstChild("PPart") then
+				dupBlock = b
+				break
+			end
+		end
+		if dupBlock then break end
+		task.wait()
+	end
+
+	if not dupBlock then
+		warn("[InfiniteBlocks] Failed to detect placed scalable block: " .. tostring(blockName))
+		return false
+	end
+
+	local scaleCalls = math.max(1, math.ceil((amountNeeded or 1) / 4) + 1)
+	for n = 1, scaleCalls do
+		if not autoBuildRunning then break end
+		task.spawn(function()
+			pcall(function()
+				scaleRF:InvokeServer(dupBlock, dupeSize, dupeCFrame)
+			end)
+		end)
+		if progressCallback then
+			progressCallback(blockName, n, scaleCalls)
+		end
+	end
+
+	forceAnchorBlocks({ dupBlock })
+	return true
+end
+
+local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
+	local placeTool = equipTool("BuildingTool")
+	local scaleTool = equipTool("ScalingTool")
+	local deleteTool = findToolAnywhere("DeleteTool") or findToolAnywhere("DeletingTool")
+	local propTool = findToolAnywhere("PropertiesTool")
+
+	local placeRF = placeTool and placeTool:FindFirstChild("RF")
+	local scaleRF = scaleTool and scaleTool:FindFirstChild("RF")
+	local deleteRF = deleteTool and deleteTool:FindFirstChild("RF")
+	local propRF = propTool and propTool:FindFirstChild("SetPropertieRF")
+
+	local inputScript = ReplicatedStorage:FindFirstChild("InputLocalScript")
+	local queueRF = inputScript and inputScript:FindFirstChild("QueueBlocksRequest")
+
+	local myZone = getZonePart(getPlayerZone())
+	local folder = getPlayerBlocksFolder()
+
+	if not (placeRF and scaleRF and deleteRF and propRF and queueRF and myZone and folder) then
+		warn("[InfiniteBlocks] Missing required remotes/tools for Non-Block Dupe!")
+		return {}
+	end
+
+	local MAX_BLOCKS_PER_MACHINE = 95
+	local currentElevationY = 1000
+	local halfZ = myZone.Size.Z * 0.5
+	local backZ = halfZ - 5
+
+	local colX = Vector3.new(1, 0, 0)
+	local colY = Vector3.new(0, 0, 1)
+	local colZ = Vector3.new(0, -1, 0)
+
+	local function firePistonQueue(piston, extend)
+		local char = getCharacter()
+		local args = {
+			{
+				{
+					piston,
+					true,
+					false,
+					false,
+					char,
+					true,
+					false,
+					true,
+					extend and true or false,
+					extend and false or true,
+				},
+			},
+		}
+		pcall(function()
+			queueRF:FireServer(unpack(args))
+		end)
+	end
+
+	local function waitForBlock(name, beforeMap, timeout)
+		local t0 = os.clock()
+		while (os.clock() - t0) < (timeout or 2.0) do
+			for _, b in ipairs(folder:GetChildren()) do
+				if b.Name == name and not beforeMap[b] and b:FindFirstChild("PPart") then
+					return b
+				end
+			end
+			task.wait()
+		end
+		return nil
+	end
+
+	local allDupedBlocks = {}
+
+	for _, target in ipairs(itemsToDupe) do
+		if not autoBuildRunning then break end
+		local blockName = target.Name
+		local neededAmount = target.Amount or 1
+		local duplicatedForThisType = 0
+
+		while autoBuildRunning and duplicatedForThisType < neededAmount do
+			local beforePiston = {}
+			for _, b in ipairs(folder:GetChildren()) do beforePiston[b] = true end
+
+			local pistonRelCF = CFrame.fromMatrix(Vector3.new(0, currentElevationY, backZ), colX, colY, colZ)
+			pcall(function()
+				placeRF:InvokeServer("Piston", math.max(1, getBlockCount("Piston")), myZone, pistonRelCF, true, true)
+			end)
+			local helperPiston = waitForBlock("Piston", beforePiston, 2.5)
+			local pistonPart = helperPiston and (helperPiston:FindFirstChild("PPart") or helperPiston:FindFirstChild("Base"))
+			if not helperPiston or not pistonPart then break end
+
+			pcall(function()
+				propRF:InvokeServer("Piston length", { helperPiston }, 10.5)
+				propRF:InvokeServer("Piston speed", { helperPiston }, 600)
+			end)
+
+			local topPart = helperPiston:FindFirstChild("TopPart") or pistonPart
+			pcall(function()
+				topPart.Anchored = false
+				topPart.CanCollide = false
+				propRF:InvokeServer("Anchored", { topPart }, false)
+				propRF:InvokeServer("Collision", { topPart }, false)
+			end)
+
+			firePistonQueue(helperPiston, false)
+			task.wait(0.05)
+
+			local beforeWood = {}
+			for _, b in ipairs(folder:GetChildren()) do beforeWood[b] = true end
+			local topSizeX = (topPart:IsA("BasePart") and topPart.Size.X) or 2
+			local offsetDist = (topSizeX * 0.5) + 1
+
+			pcall(function()
+				placeRF:InvokeServer("WoodBlock", math.max(1, getBlockCount("WoodBlock")), topPart, CFrame.new(-offsetDist, 0, 0), false, true)
+			end)
+			local helperBase = waitForBlock("WoodBlock", beforeWood, 2.5)
+			local woodPart = helperBase and (helperBase:FindFirstChild("PPart") or helperBase.PrimaryPart)
+			if not helperBase or not woodPart then
+				pcall(function() deleteRF:InvokeServer(helperPiston) end)
+				break
+			end
+
+			local addHeight = 6
+			local scaledWoodSize = Vector3.new(2, 2 + addHeight, 2)
+			local scaledWoodCF = woodPart.CFrame * CFrame.new(0, addHeight * 0.5, 0)
+			pcall(function()
+				scaleRF:InvokeServer(helperBase, scaledWoodSize, scaledWoodCF)
+			end)
+
+			local currentTowerTop = (2 + addHeight) * 0.5
+			local machinePlacedCount = 0
+			local currentMachineBlocks = {}
+
+			while autoBuildRunning and duplicatedForThisType < neededAmount and machinePlacedCount < MAX_BLOCKS_PER_MACHINE do
+				local beforeSpawn = {}
+				for _, b in ipairs(folder:GetChildren()) do beforeSpawn[b] = true end
+
+				local centerOffset = currentTowerTop + 0.95
+				currentTowerTop = currentTowerTop + 1.95
+				local blockRelCF = CFrame.new(0, centerOffset, 0)
+
+				pcall(function()
+					placeRF:InvokeServer(blockName, math.max(1, getBlockCount(blockName)), woodPart, blockRelCF, false, true)
+				end)
+
+				local newBlock = waitForBlock(blockName, beforeSpawn, 2.0)
+				if not newBlock then break end
+
+				duplicatedForThisType += 1
+				machinePlacedCount += 1
+				allDupedBlocks[#allDupedBlocks + 1] = newBlock
+				currentMachineBlocks[#currentMachineBlocks + 1] = newBlock
+
+				firePistonQueue(helperPiston, true)
+				task.wait(0.1)
+				if machinePlacedCount < MAX_BLOCKS_PER_MACHINE and duplicatedForThisType < neededAmount then
+					firePistonQueue(helperPiston, false)
+					task.wait(0.1)
+				end
+
+				if progressCallback then
+					progressCallback(blockName, duplicatedForThisType, neededAmount)
+				end
+			end
+
+			firePistonQueue(helperPiston, true)
+			task.wait(0.06)
+			forceAnchorBlocks(currentMachineBlocks, propRF)
+			task.wait(0.06)
+
+			pcall(function() deleteRF:InvokeServer(helperBase) end)
+			pcall(function() deleteRF:InvokeServer(helperPiston) end)
+
+			currentElevationY += currentTowerTop + 20
+		end
+	end
+
+	forceAnchorBlocks(allDupedBlocks, propRF)
+	return allDupedBlocks
+end
+
+local function ensureInfiniteBlocksForBuild(entries)
+	if not infiniteBlocksEnabled or not entries or #entries == 0 then
+		return
+	end
+
+	local requiredByBlock = {}
+	for _, item in ipairs(entries) do
+		local name = item.block
+		if type(name) == "string" and name ~= "" then
+			requiredByBlock[name] = (requiredByBlock[name] or 0) + 1
+		end
+	end
+
+	local scalableTargets = {}
+	local nonScalableTargets = {}
+	for name, needed in pairs(requiredByBlock) do
+		local owned = getBlockCount(name)
+		if owned < needed then
+			local deficit = needed - owned
+			if isFunctionBlockName(name) then
+				table.insert(nonScalableTargets, { Name = name, Amount = deficit })
+			else
+				table.insert(scalableTargets, { Name = name, Amount = deficit })
+			end
+		end
+	end
+
+	for _, target in ipairs(scalableTargets) do
+		if not autoBuildRunning then break end
+		DupeScalableBlocks(target.Name, target.Amount, function(bName, step, total)
+			statusLabel.Text = string.format("Inf Scale %s: %d/%d", bName, step, total)
+		end)
+	end
+
+	if autoBuildRunning and #nonScalableTargets > 0 then
+		DupeNonScalableBlocks(nonScalableTargets, function(bName, done, needed)
+			statusLabel.Text = string.format("Inf Func %s: %d/%d", bName, done, needed)
+		end)
+	end
 end
 
 local function getAllZones(excludeOwn)
@@ -608,13 +920,14 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 	return okCount, failCount
 end
 
--- Batch 3: Properties & Scaling (Skips Scaling When Size Already Matches)
+-- Batch 3: Properties & Scaling (Skips Scaling When Size Already Matches + Infinite Scalable Fallback)
 local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusLabel)
 	local total = #entries
 	if total == 0 then return end
 	local cache = sharedCache or buildCandidateCache(zone, statusLabel)
 	local scaleRF = scaleTool and scaleTool:FindFirstChild("RF")
 	local activeScale = 0
+	local retriedScalable = {}
 
 	for idx, item in ipairs(entries) do
 		if not autoBuildRunning then break end
@@ -634,8 +947,12 @@ local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boun
 					if autoBuildRunning then
 						activeScale += 1
 						task.spawn(function()
-							pcall(scaleRF.InvokeServer, scaleRF, targetObj, safeSize, targetCF)
+							local ok, res = pcall(scaleRF.InvokeServer, scaleRF, targetObj, safeSize, targetCF)
 							activeScale -= 1
+							if (not ok or res == false) and infiniteBlocksEnabled and not item.isFunction and not retriedScalable[item.block] then
+								retriedScalable[item.block] = true
+								DupeScalableBlocks(item.block, 8)
+							end
 						end)
 					end
 				end
@@ -1598,7 +1915,7 @@ local function corner(parent, radius)
 	return c
 end
 
-local EXPANDED_SIZE = UDim2.new(0, 295, 0, 305)
+local EXPANDED_SIZE = UDim2.new(0, 295, 0, 340)
 local COLLAPSED_SIZE = UDim2.new(0, 295, 0, 44)
 
 local mainFrame = Instance.new("Frame")
@@ -1960,6 +2277,24 @@ scaleDupeBtn.MouseButton1Click:Connect(function()
 	scaleDupeBtn.BackgroundColor3 = scaleDupeEnabled and Color3.fromRGB(58, 92, 148) or Color3.fromRGB(48, 52, 62)
 end)
 
+local infBlocksBtn = Instance.new("TextButton")
+infBlocksBtn.Name = "InfiniteBlocksToggle"
+infBlocksBtn.Size = UDim2.new(1, 0, 0, 30)
+infBlocksBtn.BackgroundColor3 = Color3.fromRGB(48, 52, 62)
+infBlocksBtn.Font = Enum.Font.GothamBold
+infBlocksBtn.TextSize = 11
+infBlocksBtn.TextColor3 = Color3.fromRGB(235, 244, 255)
+infBlocksBtn.Text = "Infinite Blocks: OFF"
+infBlocksBtn.LayoutOrder = 4
+infBlocksBtn.Parent = buildPage
+corner(infBlocksBtn, 7)
+
+infBlocksBtn.MouseButton1Click:Connect(function()
+	infiniteBlocksEnabled = not infiniteBlocksEnabled
+	infBlocksBtn.Text = infiniteBlocksEnabled and "Infinite Blocks: ON" or "Infinite Blocks: OFF"
+	infBlocksBtn.BackgroundColor3 = infiniteBlocksEnabled and Color3.fromRGB(115, 72, 175) or Color3.fromRGB(48, 52, 62)
+end)
+
 local toggleBtn = Instance.new("TextButton")
 toggleBtn.Name = "StartStopAutoBuild"
 toggleBtn.Size = UDim2.new(1, 0, 0, 38)
@@ -1968,7 +2303,7 @@ toggleBtn.Font = Enum.Font.GothamBold
 toggleBtn.TextSize = 13
 toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
 toggleBtn.Text = "Start Build"
-toggleBtn.LayoutOrder = 4
+toggleBtn.LayoutOrder = 5
 toggleBtn.Parent = buildPage
 corner(toggleBtn, 8)
 
@@ -2336,6 +2671,12 @@ local function runAutoBuild()
 	local loadedEntries, bindings = loadBuildData(selectedFile)
 	if not loadedEntries or #loadedEntries == 0 then
 		statusLabel.Text = "Status: Invalid or empty file"
+		setButtonState(false)
+		return
+	end
+
+	ensureInfiniteBlocksForBuild(loadedEntries)
+	if not autoBuildRunning then
 		setButtonState(false)
 		return
 	end
