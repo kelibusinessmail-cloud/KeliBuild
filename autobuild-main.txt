@@ -1,6 +1,6 @@
--- Auto Builder (Universal Format + Span-Stretch Completion + Low-Lag Preview + 4-Batch Build + Infinite Blocks)
--- v3: Fast load (v2 fast-path parser, cached alias resolution, time-based yields),
---     O(n·k) span compression, statusLabel scope fix, piston cleanup fix, Reset Transform.
+-- Auto Builder (Universal Format + Span-Stretch + Low-Lag Preview + 4-Batch Build + Infinite Blocks)
+-- v4 REPAIR: parseBoolFlexible declaration order fixed (was nil-global, killed UI on load),
+--            top-level file list now pcall-guarded, fast-path Anchored=false respected.
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
@@ -12,7 +12,7 @@ local player = Players.LocalPlayer
 local camera = workspace.CurrentCamera
 local blockData = player:WaitForChild("Data")
 
--- Tuning (Zero artificial delays)
+-- Tuning
 local WORKER_COUNT = 28
 local MAX_CONCURRENT_SCALE = 28
 local PROPERTY_YIELD_EVERY = 350
@@ -21,7 +21,7 @@ local SCALE_DUPE_MIN_SIZE = 0.05
 local SPAN_TOLERANCE = 0.15
 
 -- Forward declarations
-local statusLabel = nil -- [FIX] assigned in UI section; referenced by earlier functions safely
+local statusLabel = nil -- assigned in UI section
 
 -- State
 local autoBuildRunning = false
@@ -140,8 +140,7 @@ local builtInBuilds = {
 	end)(),
 }
 
--- [OPT] Time-based yield helper: only yields when real frame budget was exceeded,
--- instead of fixed count thresholds (which stalled small files and stalled multiple times per frame on big ones).
+-- Time-based yield helper (yields only when 100ms of frame budget was consumed)
 local function newYielder()
 	local last = os.clock()
 	return function()
@@ -265,7 +264,7 @@ local function forceAnchorBlocks(blocksList, propRF)
 end
 
 -- =======================================================================
--- INFINITE SCALABLE & NON-SCALABLE BLOCKS (WIRED)
+-- INFINITE SCALABLE & NON-SCALABLE BLOCKS
 -- =======================================================================
 local function DupeScalableBlocks(blockName, amountNeeded, progressCallback)
 	local placeTool = equipTool("BuildingTool")
@@ -447,7 +446,6 @@ local function DupeNonScalableBlocks(itemsToDupe, progressCallback)
 			helperBase = waitForBlock("WoodBlock", beforeWood, 2.5)
 			local woodPart = helperBase and (helperBase:FindFirstChild("PPart") or helperBase.PrimaryPart)
 			if not helperBase or not woodPart then
-				-- [FIX] always clean up the piston when the wood base failed to spawn
 				pcall(function() deleteRF:InvokeServer(helperPiston) end)
 				break
 			end
@@ -664,9 +662,7 @@ local function nearlyEqual(a, b, tol)
 	return math.abs((a or 0) - (b or 0)) <= (tol or SPAN_TOLERANCE)
 end
 
--- [OPT] Compress collinear runs of same-block, same-rotation entries into single stretched
--- span entries when owned stock is lower than needed. Now buckets candidates by block name
--- and rotation first, so comparisons happen within like-groups instead of all-vs-all (O(n^2) -> O(n*k)).
+-- Span compression: buckets candidates by (block, rotation) so it's O(n*k), not O(n^2)
 local function buildSpanCompressedEntries(entries)
 	local neededByBlock = {}
 	for _, item in ipairs(entries) do
@@ -675,9 +671,7 @@ local function buildSpanCompressedEntries(entries)
 		end
 	end
 
-	-- Bucket indices by (block, rounded rotation) so run-candidates are pre-filtered
 	local buckets = {}
-	local nonSeeds = {}
 	local maybeYield = newYielder()
 	local scannedCount = 0
 	for i, item in ipairs(entries) do
@@ -685,9 +679,7 @@ local function buildSpanCompressedEntries(entries)
 		if scannedCount % 8192 == 0 then
 			maybeYield()
 		end
-		if item.isFunction then
-			nonSeeds[i] = true
-		else
+		if not item.isFunction and type(item.block) == "string" and item.block ~= "" then
 			local rx, ry, rz = item.cf.Rotation:ToEulerAnglesXYZ()
 			local rotKey = string.format("%.3f;%.3f;%.3f", rx, ry, rz)
 			local key = item.block .. "\0" .. rotKey
@@ -776,7 +768,7 @@ local function buildSpanCompressedEntries(entries)
 	for i, item in ipairs(entries) do
 		if not consumed[i] then
 			local merged = nil
-			if not item.isFunction then
+			if not item.isFunction and type(item.block) == "string" and item.block ~= "" then
 				local owned = getBlockCount(item.block)
 				local needed = neededByBlock[item.block] or 0
 				if owned < needed then
@@ -800,7 +792,7 @@ local function buildSpanCompressedEntries(entries)
 	return out, compressedRuns
 end
 
--- Spatial Grid Bucket Cache for High-Detail Lookup
+-- Spatial Grid Bucket Cache
 local function cellKeyFromPos(pos)
 	local cx = math.floor(pos.X / GRID_CELL_SIZE)
 	local cy = math.floor(pos.Y / GRID_CELL_SIZE)
@@ -906,7 +898,7 @@ local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
 	return bestObj
 end
 
--- Persistent Worker Pool Batch Runner (No Artificial Delays, Minimal Allocation)
+-- Concurrent Batch Runner
 local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boundsCenter, blockCountCache, onItemDone)
 	local total = #items
 	if total == 0 then return 0, 0 end
@@ -985,7 +977,7 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 	return okCount, failCount
 end
 
--- Batch 3: Properties & Scaling (Skips Scaling When Size Already Matches + Infinite Scalable Fallback)
+-- Batch 3: Properties & Scaling
 local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boundsCenter, sharedCache, statusText)
 	local total = #entries
 	if total == 0 then return end
@@ -1061,7 +1053,7 @@ local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boun
 	end
 end
 
--- Batch 4: Bindings Using Spatial Cache
+-- Batch 4: Bindings
 local function applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone, sharedCache)
 	if type(bindings) ~= "table" or #bindings == 0 then
 		return 0
@@ -1108,8 +1100,7 @@ end
 -- EXTRACTED LOADER (Parsers, Normalizers, Cache & Block List)
 -- =========================================================================
 
--- [OPT] Weak-keyed cache: per-record lowercase alias index, built once per table
--- instead of being rebuilt on every pickField miss.
+-- Weak-keyed cache: per-record lowercase alias index, built once per table
 local KEY_METAS = setmetatable({}, { __mode = "k" })
 
 local function pickField(tbl, keys)
@@ -1139,7 +1130,7 @@ local function pickField(tbl, keys)
 	return nil
 end
 
--- [OPT] Single-match CSV: "x,y,z" with zero allocations
+-- Single-match CSV: "x,y,z" with zero allocations
 local function fastCsv3(s)
 	local a, b, c = s:match("^([^,]+),([^,]+),([^,]+)$")
 	if a then
@@ -1179,6 +1170,24 @@ local function parseVec3WithAxisFallback(tbl, val, xKeys, yKeys, zKeys)
 		local z = tonumber(pickField(tbl, zKeys))
 		if x and y and z then
 			return Vector3.new(x, y, z)
+		end
+	end
+	return nil
+end
+
+-- [FIX] parseBoolFlexible is now declared BEFORE normalizePartRecord.
+-- Previously it was declared after, so normalizePartRecord referenced a nil
+-- global and threw "attempt to call a nil value" on foreign-format files,
+-- which crashed the UI construction at top level.
+local function parseBoolFlexible(val)
+	if type(val) == "boolean" then return val end
+	if type(val) == "number" then return val ~= 0 end
+	if type(val) == "string" then
+		local s = string.lower(val:match("^%s*(.-)%s*$") or "")
+		if s == "true" or s == "1" or s == "yes" or s == "on" then
+			return true
+		elseif s == "false" or s == "0" or s == "no" or s == "off" then
+			return false
 		end
 	end
 	return nil
@@ -1310,20 +1319,6 @@ local function normalizePartRecord(part, fallbackBlockName, fallbackId)
 	}
 end
 
-local function parseBoolFlexible(val)
-	if type(val) == "boolean" then return val end
-	if type(val) == "number" then return val ~= 0 end
-	if type(val) == "string" then
-		local s = string.lower(val:match("^%s*(.-)%s*$") or "")
-		if s == "true" or s == "1" or s == "yes" or s == "on" then
-			return true
-		elseif s == "false" or s == "0" or s == "no" or s == "off" then
-			return false
-		end
-	end
-	return nil
-end
-
 local function extractBindings(rawTable)
 	if type(rawTable) ~= "table" then return {} end
 	local rawBinds = pickField(rawTable, { "Bindings", "bindings", "Connections", "connections", "Links", "links", "Wiring", "wiring" })
@@ -1337,8 +1332,7 @@ local function extractBindings(rawTable)
 	return out
 end
 
--- [OPT] Dedicated fast path for the v2 format (own exports, presets, most saves).
--- Skips alias resolution entirely; falls back to the tolerant parser for odd entries.
+-- Dedicated fast path for the v2 format (own exports, presets, most saves)
 local function csvToColor(s)
 	local v = fastCsv3(s)
 	if v then
@@ -1356,7 +1350,7 @@ local function tryNormalizeV2Fast(rawData)
 
 	for bName, list in pairs(groups) do
 		if type(bName) == "string" and bName ~= "" and type(list) == "table" then
-			local isFn = isFunctionBlockName(bName) -- computed once per block type
+			local isFn = isFunctionBlockName(bName)
 			for _, e in ipairs(list) do
 				if type(e) == "table" then
 					local item = nil
@@ -1375,7 +1369,8 @@ local function tryNormalizeV2Fast(rawData)
 								size = size,
 								props = {
 									Color = color,
-									Anchored = (e.a ~= nil) and (e.a == true) or true,
+									-- [FIX] explicit a=false stays false now
+									Anchored = (e.a ~= false),
 									Transparency = tonumber(e.tr),
 									CanCollide = (e.cc ~= false),
 									CastShadow = (e.ss ~= false),
@@ -1385,7 +1380,6 @@ local function tryNormalizeV2Fast(rawData)
 						end
 					end
 					if not item then
-						-- unusual entry shape: fall back to the tolerant parser
 						item = normalizePartRecord(e, bName, autoId)
 					end
 					if item then
@@ -1410,7 +1404,6 @@ end
 local function normalizeUniversalBuild(rawData)
 	if type(rawData) ~= "table" then return nil, nil end
 
-	-- [OPT] Fast path first: v2-shaped data (own exports/presets) skips alias machinery
 	local fast = tryNormalizeV2Fast(rawData)
 	if fast then
 		return fast, extractBindings(rawData)
@@ -1434,14 +1427,14 @@ local function normalizeUniversalBuild(rawData)
 	local keyedGroups = pickField(rawData, { "b", "blocksByType", "BlocksByType", "groups", "Groups" })
 	if type(keyedGroups) == "table" then
 		for blockKey, groupVal in pairs(keyedGroups) do
-			if not (type(blockKey) == "string" and blockKey ~= "" and type(groupVal) == "table") then
-				-- skip malformed groups (fast path already covered well-formed v2 groups)
-			elseif #groupVal > 0 then
-				for _, partEntry in ipairs(groupVal) do
-					pushPart(partEntry, blockKey)
+			if type(blockKey) == "string" and blockKey ~= "" and type(groupVal) == "table" then
+				if #groupVal > 0 then
+					for _, partEntry in ipairs(groupVal) do
+						pushPart(partEntry, blockKey)
+					end
+				else
+					pushPart(groupVal, blockKey)
 				end
-			else
-				pushPart(groupVal, blockKey)
 			end
 		end
 	end
@@ -1611,7 +1604,7 @@ local function invalidateBuildCache(fileChoice)
 	else
 		table.clear(parsedBuildCache)
 	end
-	table.clear(blockCountMemo) -- [OPT] stock counts change over time / after dupes
+	table.clear(blockCountMemo)
 end
 
 local function loadBuildData(fileChoice, forceReload)
@@ -1622,11 +1615,21 @@ local function loadBuildData(fileChoice, forceReload)
 
 	local entries, bindings = nil, nil
 	if builtInBuilds[fileChoice] then
-		entries, bindings = normalizeUniversalBuild(builtInBuilds[fileChoice])
+		local ok, norm, binds = pcall(normalizeUniversalBuild, builtInBuilds[fileChoice])
+		if ok then
+			entries, bindings = norm, binds
+		else
+			warn("[AutoBuilder] Preset parse failed: " .. tostring(norm))
+		end
 	elseif typeof(readfile) == "function" and fileChoice ~= "None" then
 		local ok, raw = pcall(readfile, buildFolderName .. "/" .. fileChoice)
 		if ok and type(raw) == "string" then
-			entries, bindings = parseRawBuildString(raw)
+			local parseOk, norm, binds = pcall(parseRawBuildString, raw)
+			if parseOk then
+				entries, bindings = norm, binds
+			else
+				warn("[AutoBuilder] File parse failed (" .. tostring(fileChoice) .. "): " .. tostring(norm))
+			end
 		end
 	end
 
@@ -1640,36 +1643,43 @@ local function loadBuildData(fileChoice, forceReload)
 end
 
 local function getFileBlockList(fileChoice)
-	local entries = loadBuildData(fileChoice)
-	if not entries or #entries == 0 then
-		return { "No blocks in file" }
-	end
-
-	local counts = {}
-	local names = {}
-	for _, entry in ipairs(entries) do
-		local bName = entry.block
-		if type(bName) == "string" and bName ~= "" then
-			if not counts[bName] then
-				counts[bName] = 0
-				table.insert(names, bName)
-			end
-			counts[bName] += 1
+	local okOpts, opts = pcall(function()
+		local entries = loadBuildData(fileChoice)
+		if not entries or #entries == 0 then
+			return { "No blocks in file" }
 		end
-	end
-	table.sort(names)
 
-	if #names == 0 then
-		return { "No blocks in file" }
-	end
+		local counts = {}
+		local names = {}
+		for _, entry in ipairs(entries) do
+			local bName = entry.block
+			if type(bName) == "string" and bName ~= "" then
+				if not counts[bName] then
+					counts[bName] = 0
+					table.insert(names, bName)
+				end
+				counts[bName] += 1
+			end
+		end
+		table.sort(names)
 
-	local options = {}
-	for _, bName in ipairs(names) do
-		local needed = counts[bName]
-		local owned = getBlockCount(bName)
-		table.insert(options, string.format("%s — %d req (have %d)", bName, needed, owned))
+		if #names == 0 then
+			return { "No blocks in file" }
+		end
+
+		local options = {}
+		for _, bName in ipairs(names) do
+			local needed = counts[bName]
+			local owned = getBlockCount(bName)
+			table.insert(options, string.format("%s — %d req (have %d)", bName, needed, owned))
+		end
+		return options
+	end)
+	if okOpts and type(opts) == "table" and #opts > 0 then
+		return opts
 	end
-	return options
+	warn("[AutoBuilder] getFileBlockList failed: " .. tostring(opts))
+	return { "Error reading file" }
 end
 
 -- Export Encoder
@@ -2196,7 +2206,6 @@ contentScroll.ScrollingDirection = Enum.ScrollingDirection.Y
 contentScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
 contentScroll.Parent = mainFrame
 
--- [FIX] statusLabel was forward-declared at the top; no `local` keyword here
 statusLabel = Instance.new("TextLabel")
 statusLabel.Size = UDim2.new(1, -16, 0, 24)
 statusLabel.Position = UDim2.new(0, 8, 1, -28)
@@ -2660,7 +2669,6 @@ for _, spec in ipairs(rotSpecs) do
 	end)
 end
 
--- [NEW] Reset accumulated nudge/rotation transform
 local resetTransformBtn = Instance.new("TextButton")
 resetTransformBtn.Name = "ResetTransformButton"
 resetTransformBtn.Size = UDim2.new(1, 0, 0, 28)
@@ -2989,7 +2997,6 @@ toggleBtn.MouseButton1Click:Connect(function()
 		autoBuildRunning = false
 		toggleBtn.Text = "Stopping..."
 	else
-		-- [OPT] transform-only update instead of forcing a full preview rebuild on start
 		if previewEnabled then
 			refreshPreview(statusLabel, false)
 		end
