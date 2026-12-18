@@ -1,5 +1,5 @@
 -- Auto Builder v5 (Universal Format + Span-Stretch + Adaptive Concurrency + Infinite Blocks)
--- v5: adaptive worker ramp (24 -> up to 160 workers), scaling concurrency 64,
+-- v5: adaptive worker ramp (64 -> up to 400 workers, 400 blocks/s target), scaling concurrency 160,
 --     all prior fixes (parseBoolFlexible order, statusLabel scope, pcall-guarded loads).
 
 local Players = game:GetService("Players")
@@ -13,13 +13,14 @@ local camera = workspace.CurrentCamera
 local blockData = player:WaitForChild("Data")
 
 -- Tuning (Adaptive Concurrency)
-local WORKER_COUNT_START = 24      -- initial placement workers, ramps up
-local WORKER_COUNT_MAX = 160      -- hard ceiling; raise to 250 if server keeps up
-local WORKER_RAMP_STEP = 14       -- workers added per ramp tick on clean windows
-local WORKER_RAMP_INTERVAL = 0.2  -- seconds between ramp evaluations
-local FAIL_BACKOFF_RATIO = 0.25   -- stop growing if >25% of last window failed
-local MAX_CONCURRENT_SCALE = 64    -- scaling round-trip cap (batch 3)
-local PROPERTY_YIELD_EVERY = 1500 -- status/yield cadence for property batch
+local TARGET_BLOCKS_PER_SEC = 400
+local WORKER_COUNT_START = 64
+local WORKER_COUNT_MAX = 400
+local WORKER_RAMP_STEP = 32
+local WORKER_RAMP_INTERVAL = 0.1
+local FAIL_BACKOFF_RATIO = 0.25
+local MAX_CONCURRENT_SCALE = 160
+local PROPERTY_YIELD_EVERY = 1500
 local GRID_CELL_SIZE = 10
 local SCALE_DUPE_MIN_SIZE = 0.05
 local SPAN_TOLERANCE = 0.15
@@ -960,21 +961,28 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 		task.spawn(workerLoop)
 	end
 
-	-- Adaptive supervisor: measures per-window success/failure, ramps on clean windows
+	-- Adaptive supervisor: measures per-window success rate and failure ratio,
+	-- ramps workers only while the rate is under the target and failures stay low
 	local lastUiClock = 0
 	local lastWinOk, lastWinFail = 0, 0
+	local lastWinClock = os.clock()
 	while autoBuildRunning and finishedCount < total do
 		task.wait(WORKER_RAMP_INTERVAL)
+
+		local now = os.clock()
+		local elapsed = math.max(now - lastWinClock, 1e-3)
+		lastWinClock = now
 
 		local winOk = okCount - lastWinOk
 		local winFail = failCount - lastWinFail
 		lastWinOk, lastWinFail = okCount, failCount
 		local window = winOk + winFail
+		local windowRate = winOk / elapsed
 
 		if window > 0 and autoBuildRunning then
-			if (winFail / window) <= FAIL_BACKOFF_RATIO
-				and liveWorkers < WORKER_COUNT_MAX
-				and nextIndex <= total then
+			local cleanWindow = (winFail / window) <= FAIL_BACKOFF_RATIO
+			local belowTarget = windowRate < TARGET_BLOCKS_PER_SEC
+			if cleanWindow and belowTarget and liveWorkers < WORKER_COUNT_MAX and nextIndex <= total then
 				for _ = 1, WORKER_RAMP_STEP do
 					if not autoBuildRunning or nextIndex > total or liveWorkers >= WORKER_COUNT_MAX then
 						break
@@ -984,8 +992,8 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 			end
 		end
 
-		if onItemDone and (os.clock() - lastUiClock) >= 0.1 then
-			lastUiClock = os.clock()
+		if onItemDone and (now - lastUiClock) >= 0.1 then
+			lastUiClock = now
 			onItemDone(finishedCount, total)
 		end
 	end
