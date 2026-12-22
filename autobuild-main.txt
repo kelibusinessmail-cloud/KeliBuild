@@ -1,16 +1,4 @@
--- Auto Builder v7.0.1 (Locked-In Working Architecture + Verified Fixes)
--- Keeps exact v7.0 BETA contracts:
---   * getRealBlockCount: Data (Value - Used) + BuildGui text fallback (1 heuristic)
---   * isRegularBlock: case-insensitive "block" substring
---   * Regular Pipeline: Seed + concurrent scaleRF burst (ceil(missing/4)+1) straight to overflow
---   * Non-Regular Pipeline: SPRB_DupePlatform + HRP/Camera relocation + Heartbeat proximity + Piston/WoodBlock tower
--- Fixes applied on top of v7.0:
---   1. Raycast draggers in UserInputService.InputBegan (fixes ClickDetector.MouseButton1Down error)
---   2. getAnchoredCFrame centers build at current plot origin (fixes world-coord offset when loading saved plots)
---   3. 7-arg plot placement uses CFrame.new() relative offset (Test 7 verified) and non-decreasing countArg
---   4. DupeNonRegularBlocks_BETA machine platform/HRP positioned relative to myZone world CFrame
---   5. Safe multi-tool equip (Humanoid:EquipTool + direct parent fallback)
-
+-- Auto Builder v7.0.2 (Locked-In + No WoodBlock Spam + Fuzzy Data Key + Clean Multi-Tool)
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
@@ -124,7 +112,6 @@ local activeAxisDrag = nil
 local lastDragUpdateClock = 0
 local currentOnDragDelta = nil
 
--- Multi-tool cache
 local remotes = {
     buildTool = nil, scaleTool = nil, propTool = nil, deleteTool = nil,
     placeRF = nil, scaleRF = nil, propRF = nil, deleteRF = nil, queueRF = nil,
@@ -269,8 +256,26 @@ local function isRegularBlock(blockName)
     return string.find(string.lower(blockName), "block", 1, true) ~= nil
 end
 
+-- Fuzzy key resolver: matches "RedJet" <-> "Red Jet", case-insensitive
+local function resolveDataKey(blockName)
+    if type(blockName) ~= "string" or blockName == "" then return blockName end
+    local dataFolder = player:FindFirstChild("Data") or blockData
+    if not dataFolder then return blockName end
+    if dataFolder:FindFirstChild(blockName) then return blockName end
+    local lower = string.lower(blockName)
+    local compact = lower:gsub("%s+", "")
+    for _, child in ipairs(dataFolder:GetChildren()) do
+        local cLower = string.lower(child.Name)
+        if cLower == lower or cLower:gsub("%s+", "") == compact then
+            return child.Name
+        end
+    end
+    return blockName
+end
+
 local function getRealBlockCount(blockName)
     if type(blockName) ~= "string" or blockName == "" then return 0 end
+    blockName = resolveDataKey(blockName)
 
     local dataFolder = player:FindFirstChild("Data") or blockData
     local entry = dataFolder and dataFolder:FindFirstChild(blockName)
@@ -295,8 +300,11 @@ local function getRealBlockCount(blockName)
                     usedVal = tonumber(usedSibling.Value) or 0
                 end
             end
+            -- If game doesn't use Used (usedVal == 0), Value itself is the remaining count
+            if usedVal <= 0 then
+                return math.max(0, math.floor(totalVal))
+            end
             local avail = math.max(0, math.floor(totalVal - usedVal))
-            if avail == 0 then return 0 end
             return avail
         end
     end
@@ -320,7 +328,7 @@ local function getRealBlockCount(blockName)
     return 0
 end
 
--- ==================== CHARACTER / MULTI-TOOL ====================
+-- ==================== CHARACTER / MULTI-TOOL (DIRECT PARENT) ====================
 local function getCharacter() return player.Character end
 
 local function getHRP()
@@ -342,8 +350,8 @@ local function findToolAnywhere(toolName)
     return nil
 end
 
--- Safe multi-tool equip: pulls tools out of Backpack via EquipTool, then directly
--- places remaining tools in Character without cloning (preserves RF remotes).
+-- Direct .Parent = char for all tools simultaneously (verified by Test 1/Test 7)
+-- No Humanoid:EquipTool, no clone — avoids "trying to set locked parent" and single-tool kicks.
 local function equipAllTools()
     local char = getCharacter()
     if not char then return false end
@@ -352,41 +360,12 @@ local function equipAllTools()
     local names = { "BuildingTool", "ScalingTool", "PropertiesTool" }
     if deleteTool then table.insert(names, deleteTool.Name) end
 
-    local hum = char:FindFirstChildOfClass("Humanoid")
-
-    -- Pass 1: EquipTool for any tool currently in Backpack
     for _, toolName in ipairs(names) do
-        if not char:FindFirstChild(toolName) then
-            local tool = findToolAnywhere(toolName)
-            if tool and hum then
-                pcall(function() hum:EquipTool(tool) end)
-                task.wait(0.03)
-            end
+        local tool = findToolAnywhere(toolName)
+        if tool and tool.Parent ~= char then
+            pcall(function() tool.Parent = char end)
         end
     end
-
-    -- Pass 2: Direct parent for tools unequipped back to Backpack by EquipTool
-    for _, toolName in ipairs(names) do
-        if not char:FindFirstChild(toolName) then
-            local tool = findToolAnywhere(toolName)
-            if tool and tool.Parent ~= char then
-                pcall(function() tool.Parent = char end)
-                task.wait(0.02)
-            end
-        end
-    end
-
-    -- Pass 3: If still missing and locked in Backpack, re-equip so at least the active ones are in Character
-    for _, toolName in ipairs(names) do
-        if not char:FindFirstChild(toolName) then
-            local tool = findToolAnywhere(toolName)
-            if tool and hum then
-                pcall(function() hum:EquipTool(tool) end)
-                task.wait(0.03)
-            end
-        end
-    end
-
     task.wait(0.05)
 
     local bTool = char:FindFirstChild("BuildingTool") or findToolAnywhere("BuildingTool")
@@ -475,7 +454,8 @@ local function DupeRegularBlock_BETA(blockName, missingCount, progressCallback)
         return false
     end
 
-    local owned = getRealBlockCount(blockName)
+    local dataKey = resolveDataKey(blockName)
+    local owned = getRealBlockCount(dataKey)
     if owned <= 0 then
         warn("[BETA-Regular] Owned 0 " .. tostring(blockName))
         return false
@@ -493,7 +473,7 @@ local function DupeRegularBlock_BETA(blockName, missingCount, progressCallback)
     for _, b in ipairs(folder:GetChildren()) do beforeMap[b] = true end
 
     pcall(function()
-        placeRF:InvokeServer(blockName, math.max(1, owned), myZone, CFrame.new(0, 2, 0), true, true)
+        placeRF:InvokeServer(dataKey, math.max(1, owned), myZone, CFrame.new(0, 2, 0), true, true)
     end)
 
     local seed = nil
@@ -501,7 +481,7 @@ local function DupeRegularBlock_BETA(blockName, missingCount, progressCallback)
     while (os.clock() - t0) < 4 do
         if not isSessionAlive(mySession) then return false end
         for _, b in ipairs(folder:GetChildren()) do
-            if b.Name == blockName and not beforeMap[b] and b:FindFirstChild("PPart") then
+            if b.Name == dataKey and not beforeMap[b] and b:FindFirstChild("PPart") then
                 seed = b
                 break
             end
@@ -511,7 +491,7 @@ local function DupeRegularBlock_BETA(blockName, missingCount, progressCallback)
     end
 
     if not seed then
-        warn("[BETA-Regular] Seed detection failed: " .. tostring(blockName))
+        warn("[BETA-Regular] Seed detection failed: " .. tostring(dataKey))
         return false
     end
 
@@ -652,14 +632,20 @@ local function DupeNonRegularBlocks_BETA(itemsToDupe, progressCallback)
 
     for _, target in ipairs(itemsToDupe) do
         if not isSessionAlive(mySession) then break end
-        local blockName = target.Name
+        local blockName = resolveDataKey(target.Name)
         local neededAmount = target.Amount or 1
         local duplicatedForThisType = 0
+
+        local initialOwned = getRealBlockCount(blockName)
+        if initialOwned <= 0 then
+            warn("[BETA-NonRegular] " .. tostring(blockName) .. " owned 0 — skipping (need >=1 seed)")
+            break
+        end
 
         while isSessionAlive(mySession) and duplicatedForThisType < neededAmount do
             local pistonOwned = getRealBlockCount("Piston")
             if pistonOwned <= 0 then
-                warn("[BETA-NonRegular] Owned 0 Piston")
+                warn("[BETA-NonRegular] Owned 0 Piston — cannot build machine")
                 break
             end
 
@@ -764,6 +750,14 @@ local function DupeNonRegularBlocks_BETA(itemsToDupe, progressCallback)
                 end
             end
 
+            -- FIX: abort loop if this machine placed 0 target blocks (prevents WoodBlock spam)
+            if machinePlacedCount == 0 then
+                warn("[BETA-NonRegular] Machine placed 0 " .. tostring(blockName) .. " — aborting to prevent helper spam")
+                pcall(function() deleteRF:InvokeServer(helperBase) end)
+                pcall(function() deleteRF:InvokeServer(helperPiston) end)
+                break
+            end
+
             firePistonQueue(helperPiston, true)
             task.wait(0.06)
             forceAnchorBlocks(currentMachineBlocks)
@@ -817,13 +811,19 @@ local function ensureInfiniteBlocksForBuild(entries)
     local nonRegularMissing = {}
 
     for name, need in pairs(requiredByBlock) do
-        local have = getRealBlockCount(name) + getPersistentDupeCount(name)
+        local dataKey = resolveDataKey(name)
+        local have = getRealBlockCount(dataKey) + getPersistentDupeCount(name)
         if have < need then
             local missing = need - have
             if isRegularBlock(name) then
                 table.insert(regularMissing, { Name = name, Need = need, Have = have, Missing = missing })
             else
-                table.insert(nonRegularMissing, { Name = name, Need = need, Have = have, Missing = missing })
+                -- FIX: BETA requires have > 0 for non-regular (Piston tower needs seed)
+                if have > 0 then
+                    table.insert(nonRegularMissing, { Name = dataKey, Need = need, Have = have, Missing = missing })
+                else
+                    warn("[BETA-NonRegular] Skipping " .. tostring(name) .. " (owned 0 — need at least 1 seed)")
+                end
             end
         end
     end
@@ -908,7 +908,7 @@ local function computeEntryCenter(entries)
     return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
 end
 
--- FIXED: centers build at current plotOriginCF.Position instead of adding file boundsCenter world coords
+-- Centers build at current plotOriginCF.Position (fixes offset when loaded file bounds differ from plot)
 local function getAnchoredCFrame(item, plotOriginCF, boundsCenter)
     local localOffset = item.cf.Position - boundsCenter
     local rotatedLocalOffset = previewRotation:VectorToWorldSpace(localOffset)
@@ -1183,19 +1183,18 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 
             local item = items[idx]
             local bName = item.block
+            local dataKey = resolveDataKey(bName)
 
-            -- Keep countArg >= current owned (server rejects count < owned)
-            local fresh = getRealBlockCount(bName)
-            local ownedCount = blockCountCache[bName] or 1
+            local fresh = getRealBlockCount(dataKey)
+            local ownedCount = blockCountCache[dataKey] or 1
             if fresh > ownedCount then ownedCount = fresh end
             if ownedCount <= 0 then ownedCount = 1 end
-            blockCountCache[bName] = ownedCount
+            blockCountCache[dataKey] = ownedCount
 
             local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
             local anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true
 
-            -- FIXED: Verified 7-arg call with CFrame.new() as relative CF and targetCF as world CF
-            local ok, res = pcall(rf.InvokeServer, rf, bName, ownedCount, zonePart, CFrame.new(), anchored, targetCF, false)
+            local ok, res = pcall(rf.InvokeServer, rf, dataKey, ownedCount, zonePart, CFrame.new(), anchored, targetCF, false)
             local placed = ok and res ~= false
 
             if placed then okCount += 1 else failCount += 1 end
@@ -1276,7 +1275,7 @@ local function applyPropertiesBatch(entries, scaleTool, zone, plotOriginCF, boun
         if not autoBuildRunning or stopBuild then break end
         local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
         local searchRadius = math.max(6, (item.size and item.size.Magnitude or 0) * 0.5)
-        local targetObj = findCachedBlockNear(cache, item.block, targetCF.Position, searchRadius)
+        local targetObj = findCachedBlockNear(cache, resolveDataKey(item.block), targetCF.Position, searchRadius)
         if targetObj then
             local part = getTargetPart(targetObj)
             local props = item.props
@@ -1824,7 +1823,8 @@ local function getFileBlockList(fileChoice)
         local options = {}
         for _, bName in ipairs(names) do
             local needed = counts[bName]
-            local owned = getRealBlockCount(bName) + getPersistentDupeCount(bName)
+            local dataKey = resolveDataKey(bName)
+            local owned = getRealBlockCount(dataKey) + getPersistentDupeCount(bName)
             table.insert(options, string.format("%s — %d req (have %d)", bName, needed, owned))
         end
         return options
@@ -1913,7 +1913,7 @@ local function exportPlotToV2(zoneObj)
     return { v = 2, b = bGroups }, totalCount
 end
 
--- ==================== PREVIEW SYSTEM (RAYCAST DRAGGERS FIXED) ====================
+-- ==================== PREVIEW SYSTEM (RAYCAST DRAGGERS) ====================
 local function clearDraggers()
     activeAxisDrag = nil
     table.clear(draggerHandles)
@@ -2199,7 +2199,7 @@ titleLabel.Font = Enum.Font.GothamBold
 titleLabel.TextSize = 15
 titleLabel.TextXAlignment = Enum.TextXAlignment.Left
 titleLabel.TextColor3 = Color3.fromRGB(240, 244, 255)
-titleLabel.Text = "Auto Builder v7.0.1"
+titleLabel.Text = "Auto Builder v7.0.2"
 titleLabel.Parent = header
 
 refreshBtn = Instance.new("TextButton")
