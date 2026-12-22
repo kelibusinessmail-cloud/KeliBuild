@@ -1,4 +1,4 @@
--- Auto Builder v7.1 (Multi-Tool Clone Equip + Raycast Draggers + BETA Pipelines)
+-- Auto Builder v7.2 (Working Multi-Tool Direct Parent + Fixed CFrame + BETA Pipelines)
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local HttpService = game:GetService("HttpService")
@@ -258,7 +258,7 @@ local function getRealBlockCount(blockName)
     return 0
 end
 
--- ==================== CHARACTER / MULTI-TOOL (NO LOCKED PARENT) ====================
+-- ==================== CHARACTER / MULTI-TOOL (DIRECT PARENT) ====================
 local function getCharacter() return player.Character end
 local function getHRP() local c = getCharacter(); return c and c:FindFirstChild("HumanoidRootPart") end
 
@@ -270,7 +270,7 @@ local function findToolAnywhere(toolName)
     return nil
 end
 
--- Clones/equips all tools into Character simultaneously without Backpack parent lock warnings
+-- Directly parent all tools into Character (no Humanoid:EquipTool, no clone, no locked parent warning)
 local function equipAllTools()
     local char = getCharacter()
     if not char then return false end
@@ -278,32 +278,13 @@ local function equipAllTools()
     local names = { "BuildingTool", "ScalingTool", "PropertiesTool" }
     if deleteTool then table.insert(names, deleteTool.Name) end
 
-    local hum = char:FindFirstChildOfClass("Humanoid")
-
-    -- First pass: use EquipTool to pull out of locked Backpack cleanly
     for _, toolName in ipairs(names) do
-        if not char:FindFirstChild(toolName) then
-            local tool = findToolAnywhere(toolName)
-            if tool and hum then
-                pcall(function() hum:EquipTool(tool) end)
-            end
+        local tool = findToolAnywhere(toolName)
+        if tool and tool.Parent ~= char then
+            pcall(function() tool.Parent = char end)
         end
     end
-
-    -- Second pass: EquipTool swaps previous tool back to Backpack; clone any missing tools into Character
-    for _, toolName in ipairs(names) do
-        if not char:FindFirstChild(toolName) then
-            local tool = findToolAnywhere(toolName)
-            if tool then
-                local okClone, clone = pcall(function() return tool:Clone() end)
-                if okClone and clone then
-                    clone.Name = toolName
-                    pcall(function() clone.Parent = char end)
-                end
-            end
-        end
-    end
-    task.wait(0.08)
+    task.wait(0.05)
 
     local bTool = char:FindFirstChild("BuildingTool") or findToolAnywhere("BuildingTool")
     local sTool = char:FindFirstChild("ScalingTool") or findToolAnywhere("ScalingTool")
@@ -319,7 +300,7 @@ local function equipAllTools()
 
     local inputScript = ReplicatedStorage:FindFirstChild("InputLocalScript")
     remotes.queueRF = inputScript and inputScript:FindFirstChild("QueueBlocksRequest") or nil
-    return remotes.placeRF ~= nil and remotes.scaleRF ~= nil
+    return remotes.placeRF ~= nil and remotes.scaleRF ~= nil and char:FindFirstChild("BuildingTool") ~= nil
 end
 
 local function getZonePart(zone)
@@ -650,11 +631,12 @@ local function computeEntryCenter(entries)
     return Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
 end
 
+-- FIXED: do not add boundsCenter (world coords) to plotOriginCF
 local function getAnchoredCFrame(item, plotOriginCF, boundsCenter)
     local localOffset = item.cf.Position - boundsCenter
     local rotatedLocalOffset = previewRotation:VectorToWorldSpace(localOffset)
-    local pivotWorldPos = (plotOriginCF * CFrame.new(boundsCenter)).Position + nudgeOffset
-    return CFrame.new(pivotWorldPos + rotatedLocalOffset) * (previewRotation * item.cf.Rotation)
+    local finalWorldPos = plotOriginCF.Position + rotatedLocalOffset + nudgeOffset
+    return CFrame.new(finalWorldPos) * (previewRotation * item.cf.Rotation)
 end
 
 local function getTargetPart(instanceObj)
@@ -778,7 +760,7 @@ end
 
 local function findCachedBlockNear(cache, blockName, targetPos, maxDist)
     if not cache or not blockName or blockName == "" then return nil end
-    local maxDistSq, bestObj, bestDistSq = (maxDist or 6) ^ 2, nil, (maxDist or 6) ^ 2
+    local bestObj, bestDistSq = nil, (maxDist or 6) ^ 2
     local cx, cy, cz = math.floor(targetPos.X / GRID_CELL_SIZE), math.floor(targetPos.Y / GRID_CELL_SIZE), math.floor(targetPos.Z / GRID_CELL_SIZE)
     local step = math.max(1, math.ceil((maxDist or 6) / GRID_CELL_SIZE))
     for dx = -step, step do
@@ -808,12 +790,16 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
     if total == 0 then return 0, 0 end
     local rf = buildTool and buildTool:FindFirstChild("RF")
     if not rf or not zonePart then return 0, total end
+
+    -- Cache full owned counts per block (never decrement below Data.Value)
     for _, item in ipairs(items) do
         local bName = item.block
-        if blockCountCache[bName] == nil then blockCountCache[bName] = math.max(1, getRealBlockCount(bName)) end
+        if blockCountCache[bName] == nil then
+            blockCountCache[bName] = math.max(1, getRealBlockCount(bName))
+        end
     end
 
-    local zoneCF, nextIndex, liveWorkers, finishedCount, okCount, failCount = zonePart.CFrame, 1, 0, 0, 0, 0
+    local nextIndex, liveWorkers, finishedCount, okCount, failCount = 1, 0, 0, 0, 0
     local lastEquipCheck = os.clock()
 
     local function workerLoop()
@@ -823,24 +809,20 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
             if idx > total then break end
             nextIndex = idx + 1
             local item, bName = items[idx], items[idx].block
+
+            -- Always send at least the initial owned count (server checks countArg >= Data.Value)
             local ownedCount = blockCountCache[bName]
-            if not ownedCount or ownedCount <= 0 then ownedCount = math.max(1, getRealBlockCount(bName)); blockCountCache[bName] = ownedCount end
+            if not ownedCount or ownedCount <= 0 then
+                ownedCount = math.max(1, getRealBlockCount(bName))
+                blockCountCache[bName] = ownedCount
+            end
 
             local targetCF = getAnchoredCFrame(item, plotOriginCF, boundsCenter)
-            local relCF = zoneCF:ToObjectSpace(targetCF)
             local anchored = (item.props and type(item.props.Anchored) == "boolean") and item.props.Anchored or true
 
-            local ok, res = pcall(rf.InvokeServer, rf, bName, ownedCount, zonePart, relCF, anchored, targetCF, false)
+            -- Verified 7-arg call order: (name, count, zone, CFrame.new(), anchored, worldCF, false)
+            local ok, res = pcall(rf.InvokeServer, rf, bName, ownedCount, zonePart, CFrame.new(), anchored, targetCF, false)
             local placed = ok and res ~= false
-            if not placed then
-                local fresh = math.max(1, getRealBlockCount(bName))
-                if fresh ~= ownedCount then
-                    local ok2, res2 = pcall(rf.InvokeServer, rf, bName, fresh, zonePart, relCF, anchored, targetCF, false)
-                    if ok2 and res2 ~= false then placed = true; blockCountCache[bName] = math.max(1, fresh - 1) end
-                end
-            else
-                blockCountCache[bName] = math.max(0, ownedCount - 1)
-            end
             if placed then okCount += 1 else failCount += 1 end
             finishedCount += 1
         end
@@ -873,7 +855,6 @@ local function runConcurrentBatch(items, buildTool, zonePart, plotOriginCF, boun
 
     local drainStart = os.clock()
     while finishedCount < total and liveWorkers > 0 and (os.clock() - drainStart) < DRAIN_TIMEOUT do RunService.Heartbeat:Wait() end
-    if liveWorkers > 0 then warn("[AutoBuilder] " .. liveWorkers .. " workers stuck in InvokeServer, abandoning") end
     if (not autoBuildRunning or stopBuild) and nextIndex <= total then
         local remaining = total - nextIndex + 1
         failCount += remaining; finishedCount += remaining
@@ -935,7 +916,7 @@ end
 local function applyBindingsBatch(bindings, plotOriginCF, boundsCenter, zone, sharedCache)
     if type(bindings) ~= "table" or #bindings == 0 then return 0 end
     local cache = sharedCache or buildCandidateCache(zone)
-    local applied, pivotPos = 0, (plotOriginCF * CFrame.new(boundsCenter)).Position + nudgeOffset
+    local applied, pivotPos = 0, plotOriginCF.Position + nudgeOffset
     for _, bind in ipairs(bindings) do
         if not autoBuildRunning or stopBuild then break end
         if type(bind) == "table" then
@@ -1408,7 +1389,7 @@ local function updatePreviewTransformsOnly(statusText)
         end
         if idx % 1024 == 0 then maybeYield() end
     end
-    local pivotPos = (currentPlotOriginCF * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
+    local pivotPos = currentPlotOriginCF.Position + nudgeOffset
     ensureManualDraggers(pivotPos, function(deltaStuds)
         nudgeOffset += deltaStuds
         updatePreviewTransformsOnly(statusText)
@@ -1449,7 +1430,7 @@ local function refreshPreview(statusText, forceRebuildInstances)
         table.insert(previewEntriesCache, { item = item, obj = previewObj, entryColor = entryColor, lastCF = anchoredCF })
         if i % 1024 == 0 then maybeYield() end
     end
-    local pivotPos = (currentPlotOriginCF * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
+    local pivotPos = currentPlotOriginCF.Position + nudgeOffset
     ensureManualDraggers(pivotPos, function(deltaStuds)
         nudgeOffset += deltaStuds
         updatePreviewTransformsOnly(statusText)
@@ -1457,7 +1438,6 @@ local function refreshPreview(statusText, forceRebuildInstances)
     if statusText then statusText.Text = string.format("Preview (%d) | Nudge: %.1f, %.1f, %.1f", #entries, nudgeOffset.X, nudgeOffset.Y, nudgeOffset.Z) end
 end
 
--- Raycast hit helper for dragger handles (PC + Mobile touch)
 local function getDraggerFromScreen(screenPos)
     local cam = workspace.CurrentCamera or camera
     if not cam then return nil end
@@ -1466,8 +1446,7 @@ local function getDraggerFromScreen(screenPos)
     if #handles == 0 then return nil end
     local ray = cam:ViewportPointToRay(screenPos.X, screenPos.Y)
     local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Include
-    params.FilterDescendantsInstances = handles
+    params.FilterType, params.FilterDescendantsInstances = Enum.RaycastFilterType.Include, handles
     local hit = workspace:Raycast(ray.Origin, ray.Direction * 500, params)
     return hit and hit.Instance or nil
 end
@@ -1493,7 +1472,7 @@ UserInputService.InputChanged:Connect(function(input)
         if not cam then return end
         local screenDelta = input.Position - activeAxisDrag.lastScreenPos
         activeAxisDrag.lastScreenPos = input.Position
-        local pivotPos = (getPlotOriginCFrame() * CFrame.new(currentBoundsCenter)).Position + nudgeOffset
+        local pivotPos = getPlotOriginCFrame().Position + nudgeOffset
         local dist = math.max((cam.CFrame.Position - pivotPos).Magnitude, 4)
         local axisScreenVec3, onScreen = cam:WorldToViewportPoint(pivotPos + activeAxisDrag.axis * 10)
         local originScreenVec3 = cam:WorldToViewportPoint(pivotPos)
@@ -1530,7 +1509,6 @@ local mainFrame = Instance.new("Frame")
 mainFrame.Name, mainFrame.Size, mainFrame.Position = "MainFrame", EXPANDED_SIZE, UDim2.new(0.5, -147, 0.14, 0)
 mainFrame.BackgroundColor3, mainFrame.BorderSizePixel, mainFrame.Active, mainFrame.Parent = Color3.fromRGB(24, 26, 32), 0, true, screenGui
 corner(mainFrame, 12)
-
 local stroke = Instance.new("UIStroke"); stroke.Color, stroke.Thickness, stroke.Parent = Color3.fromRGB(65, 72, 88), 1.5, mainFrame
 
 local header = Instance.new("Frame")
@@ -1540,7 +1518,7 @@ corner(header, 12)
 local titleLabel = Instance.new("TextLabel")
 titleLabel.Size, titleLabel.Position, titleLabel.BackgroundTransparency = UDim2.new(1, -86, 1, 0), UDim2.new(0, 12, 0, 0), 1
 titleLabel.Font, titleLabel.TextSize, titleLabel.TextXAlignment, titleLabel.TextColor3 = Enum.Font.GothamBold, 15, Enum.TextXAlignment.Left, Color3.fromRGB(240, 244, 255)
-titleLabel.Text, titleLabel.Parent = "Auto Builder v7.1", header
+titleLabel.Text, titleLabel.Parent = "Auto Builder v7.2", header
 
 refreshBtn = Instance.new("TextButton")
 refreshBtn.Size, refreshBtn.Position, refreshBtn.BackgroundColor3 = UDim2.new(0, 32, 0, 28), UDim2.new(1, -72, 0.5, -14), Color3.fromRGB(50, 56, 70)
@@ -1872,10 +1850,19 @@ local function runAutoBuild()
     resetBuildLog(selectedFile, #loadedEntries)
     logBuild("build started: " .. selectedFile, "Builder", "START")
 
-    if not equipAllTools() then statusLabel.Text = "Status: Tools missing"; setButtonState(false); return end
+    if not equipAllTools() then
+        statusLabel.Text = "Status: BuildingTool not in Character"
+        setButtonState(false); return
+    end
 
     ensureInfiniteBlocksForBuild(loadedEntries)
     if not isSessionAlive(mySession) then setButtonState(false); return end
+
+    -- Re-verify all tools in Character after infinite-block machine restored player
+    if not equipAllTools() then
+        statusLabel.Text = "Status: Tools lost after dupe"
+        setButtonState(false); return
+    end
 
     local entries, mergedSaved = loadedEntries, 0
     if scaleDupeEnabled then
